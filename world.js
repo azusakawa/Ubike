@@ -123,6 +123,9 @@ function surfaceY(x, z, deck) {
 }
 
 // ---------- 地形網格 ----------
+// 以下顏色代碼皆以 sRGB 撰寫(設計工具所見);Three.js 頂點色為線性,寫入前轉換
+const s2l = v => v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+const srgb = a => a.map(s2l);
 function baseTerrainColor(m) {
   if (m < 0) return [0.08, 0.24, 0.42];          // 海床
   if (m < 50) return [0.52, 0.66, 0.38];         // 平原
@@ -196,7 +199,7 @@ export function buildTerrain(scene, segX = 768, segY = 1536) {
         const n = 1 + 0.055 * Math.sin(lon * 17.3 + lat * 9.1) + 0.035 * Math.sin(lon * 41.7 - lat * 27.3);
         c = c.map(v => Math.min(1, v * n));
       }
-      col[i * 3] = c[0]; col[i * 3 + 1] = c[1]; col[i * 3 + 2] = c[2];
+      col[i * 3] = s2l(c[0]); col[i * 3 + 1] = s2l(c[1]); col[i * 3 + 2] = s2l(c[2]);
     }
   }
   geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
@@ -215,7 +218,7 @@ export function buildTerrain(scene, segX = 768, segY = 1536) {
 export function buildWater(scene) {
   const water = new THREE.Mesh(
     new THREE.PlaneGeometry(400, 500, 32, 32),
-    new THREE.MeshLambertMaterial({ color: 0x2470b3, transparent: true, opacity: 0.82 })
+    new THREE.MeshPhongMaterial({ color: 0x2470b3, transparent: true, opacity: 0.82, shininess: 85, specular: 0x557799 })
   );
   water.rotation.x = -Math.PI / 2;
   water.position.y = 0.02;
@@ -322,15 +325,20 @@ function finishMesh(B, name, scene, matOpts = {}, color) {
   if (B.col) geo.setAttribute('color', new THREE.Float32BufferAttribute(B.col, 3));
   geo.setIndex(new THREE.BufferAttribute(new Uint32Array(B.idx), 1));
   geo.computeVertexNormals();
-  const mat = new THREE.MeshLambertMaterial({
+  const { phong, ...opts } = matOpts;
+  const Mat = phong ? THREE.MeshPhongMaterial : THREE.MeshLambertMaterial;
+  const mat = new Mat({
     color: color !== undefined ? color : 0xffffff,
-    vertexColors: !!B.col, side: THREE.DoubleSide, ...matOpts,
+    vertexColors: !!B.col, side: THREE.DoubleSide, ...opts,
   });
   const mesh = new THREE.Mesh(geo, mat);
   mesh.name = name;
   scene.add(mesh);
   return mesh;
 }
+
+// 水面有微弱太陽反射(Phong 鏡面),讓它看起來是水而非蓝色_paint
+const WATER_SPEC = { phong: true, shininess: 85, specular: 0x557799 };
 
 // ---------- 真實河川 ----------
 export function buildRivers(scene) {
@@ -340,7 +348,7 @@ export function buildRivers(scene) {
     const pts = samplePath(r, 1);
     if (pts.length >= 2) addStrip(B, pts, r[0], color, 0.045, false, false);
   }
-  return finishMesh(B, 'rivers_osm', scene);
+  return finishMesh(B, 'rivers_osm', scene, WATER_SPEC);
 }
 
 // ---------- 真實湖泊/水庫 ----------
@@ -361,7 +369,7 @@ export function buildLakes(scene) {
     for (const f of faces) B.idx.push(base + f[0], base + f[1], base + f[2]);
   }
   return finishMesh(B, 'lakes_osm', scene, {
-    color: 0x3a86bd, transparent: true, opacity: 0.9,
+    ...WATER_SPEC, color: 0x3a86bd, transparent: true, opacity: 0.9,
     polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
   });
 }
@@ -376,10 +384,12 @@ const ROAD_STYLE = {
 export function buildRoads(scene) {
   const out = [];
   for (const cls of ['motorway', 'trunk', 'primary']) {
-    const style = ROAD_STYLE[cls], B = makeBuilder(style.top);
+    const style = ROAD_STYLE[cls];
+    const top = srgb(style.top), side = srgb(style.side);
+    const B = makeBuilder(top);
     for (const flat of (mapData.roads && mapData.roads[cls]) || []) {
       const pts = samplePath(flat, 0);
-      if (pts.length >= 2) addRibbon(B, pts, style.w, style.top, style.side, 0.06); // 高於河面 0.045, 跨河時橋面在上
+      if (pts.length >= 2) addRibbon(B, pts, style.w, top, side, 0.06); // 高於河面 0.045, 跨河時橋面在上
     }
     const mesh = finishMesh(B, 'roads_' + cls, scene);
     if (mesh) out.push(mesh);
@@ -389,14 +399,15 @@ export function buildRoads(scene) {
 
 // ---------- 真實鐵路(道床 + 鋼軌) ----------
 export function buildRails(scene) {
-  const bed = makeBuilder([0.34, 0.31, 0.28]), steel = makeBuilder([0.72, 0.75, 0.78]);
+  const bedTop = srgb([0.34, 0.31, 0.28]), bedSide = srgb([0.22, 0.20, 0.18]), steel = srgb([0.72, 0.75, 0.78]);
+  const bed = makeBuilder(bedTop), steelV = makeBuilder(steel);
   for (const flat of mapData.rails || []) {
     const pts = samplePath(flat, 0);
     if (pts.length < 2) continue;
-    addRibbon(bed, pts, 0.055, [0.34, 0.31, 0.28], [0.22, 0.20, 0.18], 0.07);
-    addStrip(steel, pts, 0.02, [0.72, 0.75, 0.78], 0.085, true, true);
+    addRibbon(bed, pts, 0.055, bedTop, bedSide, 0.07);
+    addStrip(steelV, pts, 0.02, steel, 0.085, true, true);
   }
-  return [finishMesh(bed, 'railways_osm', scene), finishMesh(steel, 'rails_steel', scene)];
+  return [finishMesh(bed, 'railways_osm', scene), finishMesh(steelV, 'rails_steel', scene)];
 }
 
 // ---------- 城市清單(供 minimap 標示) ----------
