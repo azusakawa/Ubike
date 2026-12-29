@@ -61,19 +61,19 @@ ubike-taiwan/
 │   └── osm.json        # OSM 向量資料（河川、湖泊、公路、鐵路；由 tools/bake-osm.js 產生）
 ├── terrain/            # 地形資料
 │   ├── heightmap.bin   # 1152×2176 Float32LE 海拔圖
-│   ├── nlsc_texture.jpg # NLSC 紋理 atlas
 │   └── t8_*.png        # z8 terrarium 瓦片（降採樣來源）
 ├── terrain10/          # z10 terrarium 原始瓦片（153 張）
 ├── vendor/             # 第三方函式庫
-│   ├── three.module.js # Three.js r128
+│   ├── three.module.js # Three.js r160
 │   ├── loaders/        # GLTFLoader
 │   └── utils/          # BufferGeometryUtils
 └── tools/              # 資料處理工具
-    ├── bake-buildings.js    # NLSC 幾何烘焙器
-    ├── bake-osm.js          # OSM Overpass 下載、簡化與烘焙器
-    ├── verify-mapdata.js    # mapdata/osm.json 驗證腳本
-    ├── verify-baked.js      # NLSC 幾何驗證腳本
-    └── probe-*.js           # NLSC 服務探測腳本
+    ├── bake-buildings.js        # NLSC 幾何烘焙器
+    ├── bake-building-colors.js  # NLSC 建築顏色烘焙器（逐節點 atlas 取樣）
+    ├── bake-osm.js              # OSM Overpass 下載、簡化與烘焙器
+    ├── verify-mapdata.js        # mapdata/osm.json 驗證腳本
+    ├── verify-baked.js          # NLSC 幾何驗證腳本
+    └── probe-*.js               # NLSC 服務探測腳本
 ```
 
 ## 🗺️ 座標系統
@@ -100,6 +100,7 @@ wz(lat) = (LAT0 - lat) * DEG2U  // Z 軸（以北为負）
 - **來源**：國家地形資訊中心（NLSC）I3S SceneServer
 - **格式**：PerAttributeArray topology，包含 position/normal/uv0/color/region
 - **處理**：下載 22 個城市層級幾何 → 轉換世界座標 → 烘焙為Compact二進位格式
+- **顏色**：`bake-building-colors.js` 逐節點下載 I3S atlas 與幾何，取 `uvRegion` 中心 texel 顏色 × 幾何頂點色後寫入 `city_*.bin` 的 colors 欄位；部分城市（L2、L3 等 13 層）NLSC 只提供 32×32 白色佔位 atlas，實際顏色即為幾何頂點色。遊戲執行時不再載入 atlas 紋理
 
 ### OSM 河川、湖泊、公路與鐵路
 - **來源**：OpenStreetMap（Overpass API），© OpenStreetMap contributors
@@ -107,7 +108,7 @@ wz(lat) = (LAT0 - lat) * DEG2U  // Z 軸（以北为負）
 - **圖層**：`waterway=river`；`natural=water` 與 `waterway=reservoir`（湖泊、水庫）；`highway=motorway|trunk|primary`（不含 `*_link` 匝道）；`railway=rail|light_rail`（排除場站側線 `service` 與非主線 `usage`）
 - **處理**：Douglas–Peucker 簡化（約 100–150 m 容許誤差）→ 經緯度取 4 位小數 → `mapdata/osm.json`（約 1.9 MB）
 - **湖泊水位**：以 DEM 在湖緣與湖心取樣之下三分之一高度估算；執行時在 512 地形網格上對湖緣外 1.25 格內的頂點下挖，避免粗略網格蓋住湖面
-- **3D 呈現**：河川為貼合地形的帶狀水面；湖泊為水平水面多邊形；公路為有厚度與側牆的平頂路基（高於河面，跨河時形成橋面）；鐵路為道床加鋼軌；皆以 `heightAt()` 貼合地形網格
+- **3D 呈現**：河川為貼合地形的帶狀水面；湖泊為水平水面多邊形；公路為細帶狀路面（國道 0.06、省道 0.045、主要道路 0.032 世界單位寬，高於河面形成跨河橋面）；鐵路為細道床（0.055）加鋼軌（0.02）；皆以 `heightAt()` 貼合地形網格
 - **重跑**：`node tools/bake-osm.js`（連線 Overpass）或 `node tools/bake-osm.js --cache <資料夾>`（讀取已下載的 `osm_*.json`）
 - **驗證**：`node tools/verify-mapdata.js`
 
@@ -125,11 +126,11 @@ wz(lat) = (LAT0 - lat) * DEG2U  // Z 軸（以北为負）
 - **vcount**：Uint32LE（頂點數量）
 - **reserved**：Uint32LE（保留）
 - **positions**：Float32LE×3（世界座標）
-- **uvs**：Float32LE×2（紋理座標，從 uvRegion 屬性提取）
-- **colors**：Uint8×4（RGBA，通常為白色）
+- **uvs**：Float32LE×2（uvRegion 左上角標準化座標，僅供參考，執行時不使用）
+- **colors**：Uint8×4（RGB + alpha 255，由 `tools/bake-building-colors.js` 產生）
 
-### 紋理映射
-NLSC 資料的 `uv0` 屬性為常數 (0.5, 0.5)，因此使用 `uvRegion` 屬性（UInt16×4）作為實際紋理座標。NLSC atlas 的列由上往下編號，載入時必須設定 `flipY = false`；否則約 10% 頂點會取樣到 atlas 底部的黑色區，在建築表面形成黑色條紋。
+### 建築顏色烘焙
+NLSC 幾何的 `uv0` 為常數 (0.5, 0.5)，每個頂點的 `uvRegion` 是 atlas 上的 1 texel 區塊（32/65535 寬）。`tools/bake-building-colors.js` 依 `city_*.bin` 的頂點順序重新下載各城市幾何與對應節點 atlas，以 `uvRegion` 中心 texel 取樣（atlas 列由上往下，v=0 為頂列），乘上幾何 color 屬性後存入 `colors`。執行時 `nlsc-buildings.js` 只使用頂點色，不載入任何 atlas 圖片，因此沒有舊版共用單張 atlas 造成的黑色條紋。
 
 ## 📝 授權
 

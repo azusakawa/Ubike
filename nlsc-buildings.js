@@ -1,5 +1,6 @@
 // nlsc-buildings.js — load baked NLSC building geometry from local binaries
-// Binary format per city: [vcount u32][reserved u32][positions f32×3][uvs f32×2][colors u8×4]
+// Binary format per city: [vcount u32][reserved u32][positions f32×3][uvs f32×2][colors u8×4 (RGB + alpha 255)]
+// Colors are pre-baked by tools/bake-building-colors.js (atlas texel × geometry color per vertex)
 import * as THREE from 'three';
 
 const NUM_LAYERS = 22; // layers 0-21 are the main city layers
@@ -26,14 +27,12 @@ async function readCityBinary(layerId) {
 }
 
 // build a Three.js mesh from a baked city binary
-function buildCityMesh(city, texture) {
+function buildCityMesh(city) {
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(city.positions, 3));
-  geo.setAttribute('uv', new THREE.BufferAttribute(city.uvs, 2));
   geo.setAttribute('color', new THREE.BufferAttribute(city.colors, 4, true)); // normalized u8
   geo.computeVertexNormals();
   const mat = new THREE.MeshLambertMaterial({
-    map: texture,
     vertexColors: true,
     side: THREE.DoubleSide
   });
@@ -47,19 +46,13 @@ export async function loadBuildings(scene) {
   const group = new THREE.Group();
   group.name = 'nlsc_buildings';
   let totalVerts = 0;
-  
-  // NLSC atlas rows are top-down; default flipY would make ~10% of vertices sample the black bottom strip
-  const texture = await new Promise((resolve) => {
-    const loader = new THREE.TextureLoader();
-    loader.load('terrain/nlsc_texture.jpg', tex => { tex.flipY = false; tex.needsUpdate = true; resolve(tex); }, undefined, () => resolve(null));
-  });
-  
+
   const tasks = [];
   for (let L = 0; L < NUM_LAYERS; L++) tasks.push(readCityBinary(L));
   const cities = await Promise.all(tasks);
   for (const city of cities) {
     if (city) {
-      group.add(buildCityMesh(city, texture));
+      group.add(buildCityMesh(city));
       totalVerts += city.vcount;
     }
   }

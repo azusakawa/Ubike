@@ -298,8 +298,8 @@ function addRibbon(B, pts, width, topColor, sideColor, offset) {
     const [px, pz] = pts[i], [ox, oz] = perp(pts, i);
     const lx = px + ox * half, lz = pz + oz * half, rx = px - ox * half, rz = pz - oz * half;
     const yTop = surfaceY(px, pz, true) + offset;
-    const bl = Math.min(heightAt(lx, lz) - 0.12, yTop - 0.08);
-    const br = Math.min(heightAt(rx, rz) - 0.12, yTop - 0.08);
+    const bl = Math.min(heightAt(lx, lz) - 0.12, yTop - 0.03);
+    const br = Math.min(heightAt(rx, rz) - 0.12, yTop - 0.03);
     pushVert(B, lx, yTop, lz, topColor);  // 0 topL
     pushVert(B, rx, yTop, rz, topColor);  // 1 topR
     pushVert(B, lx, bl, lz, sideColor);   // 2 botL
@@ -334,7 +334,7 @@ function finishMesh(B, name, scene, matOpts = {}, color) {
 
 // ---------- 真實河川 ----------
 export function buildRivers(scene) {
-  const color = [0.24, 0.53, 0.78];
+  const c = new THREE.Color(0x3a86bd), color = [c.r, c.g, c.b]; // linear vertex color, same tone as lakes_osm
   const B = makeBuilder(color);
   for (const r of mapData.rivers || []) {
     const pts = samplePath(r, 1);
@@ -367,10 +367,11 @@ export function buildLakes(scene) {
 }
 
 // ---------- 真實公路(國道/省道) ----------
+// 路寬是真實比例(40-130 m)級別的細帶,不再是佔滿盆地的 0.24-0.46 單位平台
 const ROAD_STYLE = {
-  motorway: { w: 0.46, top: [0.33, 0.34, 0.37], side: [0.21, 0.22, 0.24] },
-  trunk:    { w: 0.34, top: [0.38, 0.39, 0.41], side: [0.24, 0.25, 0.27] },
-  primary:  { w: 0.24, top: [0.44, 0.45, 0.47], side: [0.27, 0.28, 0.30] },
+  motorway: { w: 0.06, top: [0.33, 0.34, 0.37], side: [0.21, 0.22, 0.24] },
+  trunk:    { w: 0.045, top: [0.38, 0.39, 0.41], side: [0.24, 0.25, 0.27] },
+  primary:  { w: 0.032, top: [0.44, 0.45, 0.47], side: [0.27, 0.28, 0.30] },
 };
 export function buildRoads(scene) {
   const out = [];
@@ -378,7 +379,7 @@ export function buildRoads(scene) {
     const style = ROAD_STYLE[cls], B = makeBuilder(style.top);
     for (const flat of (mapData.roads && mapData.roads[cls]) || []) {
       const pts = samplePath(flat, 0);
-      if (pts.length >= 2) addRibbon(B, pts, style.w, style.top, style.side, 0.11); // 高於河面 0.045, 跨河時橋面在上
+      if (pts.length >= 2) addRibbon(B, pts, style.w, style.top, style.side, 0.06); // 高於河面 0.045, 跨河時橋面在上
     }
     const mesh = finishMesh(B, 'roads_' + cls, scene);
     if (mesh) out.push(mesh);
@@ -392,8 +393,8 @@ export function buildRails(scene) {
   for (const flat of mapData.rails || []) {
     const pts = samplePath(flat, 0);
     if (pts.length < 2) continue;
-    addRibbon(bed, pts, 0.16, [0.34, 0.31, 0.28], [0.22, 0.20, 0.18], 0.11);
-    addStrip(steel, pts, 0.055, [0.72, 0.75, 0.78], 0.128, true, true);
+    addRibbon(bed, pts, 0.055, [0.34, 0.31, 0.28], [0.22, 0.20, 0.18], 0.07);
+    addStrip(steel, pts, 0.02, [0.72, 0.75, 0.78], 0.085, true, true);
   }
   return [finishMesh(bed, 'railways_osm', scene), finishMesh(steel, 'rails_steel', scene)];
 }
