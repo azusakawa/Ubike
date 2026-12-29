@@ -203,8 +203,30 @@ const mm = document.getElementById('minimap').getContext('2d');
 const MW = 200, MH = 260;
 const mmx = x => (x + 30) / 160 * (MW - 20) + 10;
 const mmz = z => (z + 10) / 250 * (MH - 20) + 10;
+
+// 地形顏色(依海拔)
+function terrainColor(m) {
+  if (m < 0) return '#1a4a7a';          // 海
+  if (m < 200) return '#4a7a3a';       // 平原/丘陵
+  if (m < 1000) return '#2a5a24';     // 森林
+  if (m < 2000) return '#7a6a4a';    // 高山褐
+  if (m < 3200) return '#8a8a7a';   // 岩灰
+  return '#e8e8f0';                  // 雪
+}
+
 function drawMinimap() {
   mm.clearRect(0, 0, MW, MH);
+  // 地形底色(簡化的海拔圖)
+  const step = 4;
+  for (let y = 0; y < MH; y += step) {
+    for (let x = 0; x < MW; x += step) {
+      const lon = (x - 10) / (MW - 20) * 160 - 30;
+      const lat = 25.8 - (y - 10) / (MH - 20) * 250;
+      const m = W.heightM(lon, lat);
+      mm.fillStyle = terrainColor(m);
+      mm.fillRect(x, y, step, step);
+    }
+  }
   // 海岸/島廓
   mm.strokeStyle = '#7fd4ff'; mm.lineWidth = 1.5; mm.beginPath();
   W.COAST.forEach(([lo, la], i) => {
@@ -234,10 +256,16 @@ const MAX_SPEED = 22;
 const locEl = document.getElementById('loc');
 const speedEl = document.getElementById('speedo');
 const lbar = document.getElementById('lbar');
+let waterTime = 0;
 
 function animate() {
   requestAnimationFrame(animate);
   const dt = Math.min(clock.getDelta(), 0.05);
+  waterTime += dt;
+  
+  // 水面動畫
+  if (waterMesh) W.animateWater(waterMesh, waterTime);
+  
   const fwd = (keys.KeyW || keys.ArrowUp) ? 1 : 0;
   const back = (keys.KeyS || keys.ArrowDown) ? 1 : 0;
   const steer = ((keys.KeyA || keys.ArrowLeft) ? 1 : 0) - ((keys.KeyD || keys.ArrowRight) ? 1 : 0);
@@ -283,12 +311,13 @@ addEventListener('resize', () => {
 });
 
 // ---------- 啟動 ----------
+let waterMesh = null;
 (async () => {
   lbar.style.width = '20%';
   await W.loadDEM();
   lbar.style.width = '60%';
   W.buildTerrain(scene);
-  W.buildWater(scene);
+  waterMesh = W.buildWater(scene);
   W.buildRivers(scene);
   W.buildRoads(scene);
   W.buildEcology(scene);

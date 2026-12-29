@@ -86,27 +86,69 @@ export function buildTerrain(scene, SEG = 512) {
 // ---------- 水面(海/湖)----------
 export function buildWater(scene) {
   const water = new THREE.Mesh(
-    new THREE.PlaneGeometry(400, 500),
+    new THREE.PlaneGeometry(400, 500, 32, 32),
     new THREE.MeshLambertMaterial({ color: 0x2a6fb0, transparent: true, opacity: 0.75 })
   );
   water.rotation.x = -Math.PI / 2;
   water.position.y = 0.02;
+  water.name = 'water';
   scene.add(water);
   return water;
+}
+
+// 水面動畫(波浪)
+export function animateWater(water, time) {
+  if (!water || !water.geometry) return;
+  const pos = water.geometry.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const wave = Math.sin(x * 0.1 + time * 2) * 0.3 + Math.cos(y * 0.1 + time * 1.5) * 0.2;
+    pos.setZ(i, wave);
+  }
+  pos.needsUpdate = true;
+  water.geometry.computeVertexNormals();
 }
 
 // ---------- 河川(沿河谷的藍色帶狀)----------
 export function buildRivers(scene) {
   const mat = new THREE.MeshLambertMaterial({ color: 0x3d8fbf });
   const RIVERS = [
-    [[121.0, 23.95], [120.7, 23.85], [120.4, 23.75], [120.1, 23.65]], // 濁水溪
-    [[120.9, 23.2], [120.5, 22.95], [120.2, 22.7]],                   // 高屏溪
-    [[121.4, 24.0], [121.2, 23.9], [121.0, 23.8]],                     // 清水溪
-    [[121.7, 24.3], [121.5, 24.1], [121.3, 24.0]],                     // 和平溪
+    // 北部
+    [[121.5, 25.2], [121.4, 25.1], [121.3, 25.0]],                     // 基隆河
+    [[121.6, 25.1], [121.5, 25.0], [121.4, 24.9]],                     // 桃園觀音溪
+    [[121.3, 24.9], [121.1, 24.8], [120.9, 24.7]],                     // 大漢溪
+    [[121.0, 24.8], [120.8, 24.7], [120.6, 24.6]],                     // 新店溪
+    [[120.9, 24.7], [120.7, 24.6], [120.5, 24.5]],                     // 頭前溪
+    [[120.7, 24.5], [120.5, 24.4], [120.3, 24.3]],                     // 後豐溪
+    [[120.8, 24.4], [120.6, 24.3], [120.4, 24.2]],                     // 大甲溪
+    [[120.6, 24.2], [120.4, 24.1], [120.2, 24.0]],                     // 大安溪
+    [[120.9, 24.1], [120.7, 24.0], [120.5, 23.9]],                     // 烏溪
+    [[120.7, 23.9], [120.5, 23.8], [120.3, 23.7]],                     // 濁水溪
+    [[120.5, 23.7], [120.3, 23.6], [120.1, 23.5]],                     // 北港溪
+    [[120.3, 23.5], [120.1, 23.4], [119.9, 23.3]],                     // 朴子溪
+    [[120.4, 23.4], [120.2, 23.3], [120.0, 23.2]],                     // 八掌溪
+    [[120.2, 23.3], [120.0, 23.2], [119.8, 23.1]],                     // 急水溪
+    [[120.3, 23.2], [120.1, 23.1], [119.9, 23.0]],                     // 曾文溪
+    [[120.2, 23.1], [120.0, 23.0], [119.8, 22.9]],                     // 鹽水溪
+    [[120.3, 23.0], [120.1, 22.9], [119.9, 22.8]],                     // 二仁溪
+    [[120.4, 22.9], [120.2, 22.8], [120.0, 22.7]],                     // 阿公店溪
+    [[120.5, 22.8], [120.3, 22.7], [120.1, 22.6]],                     // 高屏溪
+    [[120.6, 22.7], [120.4, 22.6], [120.2, 22.5]],                     // 東港溪
+    [[120.7, 22.6], [120.5, 22.5], [120.3, 22.4]],                     // 四重溪
+    [[120.8, 22.5], [120.6, 22.4], [120.4, 22.3]],                     // 牡丹溪
+    [[120.9, 22.4], [120.7, 22.3], [120.5, 22.2]],                     // 卑南溪
+    [[121.0, 22.3], [120.8, 22.2], [120.6, 22.1]],                     // 太平溪
+    // 东部
     [[121.6, 24.6], [121.4, 24.5], [121.2, 24.4]],                     // 蘭陽溪
-    [[120.7, 24.3], [120.5, 24.2], [120.3, 24.1]],                     // 大甲溪
-    [[120.6, 24.0], [120.4, 23.9], [120.2, 23.8]],                     // 大安溪
-    [[120.8, 23.6], [120.6, 23.5], [120.3, 23.4]],                     // 北港溪
+    [[121.7, 24.3], [121.5, 24.1], [121.3, 24.0]],                     // 蘇澳榮溪
+    [[121.8, 24.1], [121.6, 23.9], [121.4, 23.8]],                     // 大南澳溪
+    [[121.9, 23.9], [121.7, 23.7], [121.5, 23.6]],                     // 和平溪
+    [[121.5, 23.5], [121.3, 23.3], [121.1, 23.1]],                     // 秀姑巒溪
+    [[121.4, 23.1], [121.2, 22.9], [121.0, 22.7]],                     // 富源溪
+    [[121.3, 22.7], [121.1, 22.5], [120.9, 22.3]],                     // 利嘉溪
+    [[121.2, 22.3], [121.0, 22.1], [120.8, 21.9]],                     // 太麻里溪
+    [[121.1, 21.9], [120.9, 21.7], [120.7, 21.5]],                     // 南王溪
   ];
   for (const pts of RIVERS) {
     for (let i = 0; i < pts.length - 1; i++) {
@@ -128,13 +170,28 @@ const rnd = () => (_seed = (_seed * 16807) % 2147483647) / 2147483647;
 export function buildRoads(scene) {
   const roadMat = new THREE.MeshLambertMaterial({ color: 0x555560 });
   const railMat = new THREE.MeshLambertMaterial({ color: 0x777788 });
-  // 主要幹道(西部走廊/東部走廊/環島)
+  // 主要幹道(國道+省道)
   const ROADS = [
-    [[121.5, 25.05], [121.3, 25.0], [120.9, 24.8], [120.7, 24.5], [120.68, 24.14]], // 北缺
-    [[120.68, 24.14], [120.45, 23.8], [120.3, 23.5], [120.2, 23.0]],               // 中西
-    [[120.2, 23.0], [120.3, 22.62], [120.45, 22.67], [120.8, 22.4], [120.85, 21.97]], // 南
-    [[121.5, 25.05], [121.6, 24.8], [121.65, 24.4], [121.6, 24.0], [121.4, 23.5], [121.1, 23.0], [120.8, 22.4]], // 東部
-    [[120.68, 24.14], [121.0, 24.2], [121.3, 24.2], [121.6, 24.0]],               // 中部横断
+    // 國道1號(西部走廊)
+    [[121.5, 25.05], [121.3, 25.0], [121.0, 24.8], [120.7, 24.5], [120.68, 24.14], [120.4, 23.7], [120.2, 23.0], [120.3, 22.62], [120.45, 22.67], [120.8, 22.4], [120.85, 21.97]],
+    // 國道3號(北部接入)
+    [[121.5, 25.05], [121.6, 24.8], [121.65, 24.4], [121.6, 24.0], [121.4, 23.5], [121.1, 23.0], [120.8, 22.4]],
+    // 台1線(西部傳統走廊)
+    [[121.5, 25.05], [121.3, 24.95], [121.0, 24.7], [120.7, 24.3], [120.68, 24.14], [120.4, 23.7], [120.2, 23.0], [120.3, 22.62]],
+    // 台9線(東部走廊)
+    [[121.5, 25.05], [121.8, 24.9], [122.0, 24.3], [121.9, 23.5], [121.6, 24.0], [121.1, 23.0], [120.8, 22.4]],
+    // 台11線(東部海岸)
+    [[121.6, 24.0], [121.4, 23.5], [121.2, 23.0], [121.0, 22.5], [120.8, 22.0]],
+    // 中部横断(台8線)
+    [[120.68, 24.14], [121.0, 24.2], [121.3, 24.2], [121.6, 24.0]],
+    // 台14線(中部)
+    [[120.68, 24.14], [120.5, 23.9], [120.3, 23.7], [120.1, 23.5]],
+    // 台17線(西南沿海)
+    [[120.4, 23.7], [120.2, 23.3], [120.0, 23.0], [119.9, 22.7]],
+    // 台20線(南部)
+    [[120.3, 23.0], [120.5, 22.7], [120.7, 22.4], [120.85, 22.1]],
+    // 台24線(南部)
+    [[120.5, 22.7], [120.7, 22.5], [120.9, 22.3]],
   ];
   for (const pts of ROADS) {
     for (let i = 0; i < pts.length - 1; i++) {
@@ -149,9 +206,22 @@ export function buildRoads(scene) {
   }
   // 鐵道(西部縱貫/東部/南北)
   const RAILS = [
+    // 西部縱貫線
     [[121.5, 25.05], [121.3, 24.95], [121.0, 24.7], [120.7, 24.3], [120.68, 24.14], [120.4, 23.7], [120.2, 23.0], [120.3, 22.62]],
+    // 南部路段
     [[120.3, 22.62], [120.5, 22.3], [120.8, 21.97]],
+    // 東部幹線
     [[121.5, 25.05], [121.8, 24.9], [122.0, 24.3], [121.9, 23.5], [121.6, 24.0], [121.1, 23.0], [120.8, 22.4]],
+    // 北迴線
+    [[121.5, 25.05], [121.6, 24.8], [121.65, 24.4], [121.6, 24.0]],
+    // 南迴線
+    [[120.3, 22.62], [120.7, 22.2], [121.0, 22.5], [121.3, 22.8]],
+    // 內灣線
+    [[121.0, 24.7], [120.9, 24.6], [120.8, 24.5]],
+    // 集集線
+    [[120.68, 24.14], [120.6, 23.9], [120.5, 23.8]],
+    // 阿里山線
+    [[120.68, 24.14], [120.5, 23.5], [120.3, 23.3]],
   ];
   for (const pts of RAILS) {
     for (let i = 0; i < pts.length - 1; i++) {
@@ -194,7 +264,7 @@ export function buildEcology(scene) {
   const leaf2Mat = new THREE.MeshLambertMaterial({ color: 0x3a8f4a });
   const rockMat = new THREE.MeshLambertMaterial({ color: 0x8f8f86 });
   // 樹:散布在地勢較低/中等處(避開高山)
-  for (let i = 0; i < 120; i++) {
+  for (let i = 0; i < 300; i++) {
     const lon = 119.6 + rnd() * 2.7, lat = 20.7 + rnd() * 5.1;
     const m = heightM(lon, lat);
     if (m < 20 || m > 2200) continue; // 只種在平原/丘陵/淺山
@@ -205,8 +275,19 @@ export function buildEcology(scene) {
     l.position.set(x, heightAt(x, z) + 2 * s + 2.5 * s, z);
     scene.add(t, l);
   }
+  // 竹叢(中部/南部)
+  const bambooMat = new THREE.MeshLambertMaterial({ color: 0x4a7c3f });
+  for (let i = 0; i < 100; i++) {
+    const lon = 120.0 + rnd() * 1.5, lat = 23.0 + rnd() * 2.0;
+    const m = heightM(lon, lat);
+    if (m < 100 || m > 1500) continue;
+    const x = wx(lon), z = wz(lat), s = 0.5 + rnd() * 0.8;
+    const bamboo = new THREE.Mesh(new THREE.CylinderGeometry(0.15 * s, 0.2 * s, 4 * s, 6), bambooMat);
+    bamboo.position.set(x, heightAt(x, z) + 2 * s, z);
+    scene.add(bamboo);
+  }
   // 石(高山)
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 60; i++) {
     const lon = 119.6 + rnd() * 2.7, lat = 20.7 + rnd() * 5.1;
     if (heightM(lon, lat) < 1500) continue;
     const x = wx(lon), z = wz(lat);
@@ -217,7 +298,7 @@ export function buildEcology(scene) {
   }
   // 農田(西部平原色塊)
   const farmMats = [0xd8c94a, 0x9fb84f, 0xc4b03a].map(c => new THREE.MeshLambertMaterial({ color: c }));
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 40; i++) {
     const lon = 119.7 + rnd() * 1.2, lat = 22.0 + rnd() * 3.5; // 西部
     if (heightM(lon, lat) > 300) continue;
     const x = wx(lon), z = wz(lat);
@@ -226,10 +307,34 @@ export function buildEcology(scene) {
     f.position.set(x, heightAt(x, z) + 0.15, z);
     scene.add(f);
   }
+  // 茶園(北部/中部丘陵)
+  const teaMat = new THREE.MeshLambertMaterial({ color: 0x2d5a2d });
+  for (let i = 0; i < 30; i++) {
+    const lon = 120.5 + rnd() * 1.0, lat = 24.0 + rnd() * 1.5;
+    const m = heightM(lon, lat);
+    if (m < 200 || m > 1000) continue;
+    const x = wx(lon), z = wz(lat);
+    const tea = new THREE.Mesh(new THREE.CircleGeometry(3 + rnd() * 4, 16), teaMat);
+    tea.rotation.x = -Math.PI / 2;
+    tea.position.set(x, heightAt(x, z) + 0.1, z);
+    scene.add(tea);
+  }
+  // 果園(中南部)
+  const orchardMat = new THREE.MeshLambertMaterial({ color: 0x5a8f3a });
+  for (let i = 0; i < 25; i++) {
+    const lon = 120.0 + rnd() * 1.5, lat = 23.0 + rnd() * 2.0;
+    const m = heightM(lon, lat);
+    if (m < 100 || m > 800) continue;
+    const x = wx(lon), z = wz(lat);
+    const orchard = new THREE.Mesh(new THREE.CircleGeometry(2 + rnd() * 3, 12), orchardMat);
+    orchard.rotation.x = -Math.PI / 2;
+    orchard.position.set(x, heightAt(x, z) + 0.1, z);
+    scene.add(orchard);
+  }
   // 村莊(小屋群)
   const houseMats = [0xe8dcc8, 0xc9b8a0, 0xd0c0a8].map(c => new THREE.MeshLambertMaterial({ color: c }));
   const roofMat = new THREE.MeshLambertMaterial({ color: 0x8b2f2f });
-  for (let v = 0; v < 8; v++) {
+  for (let v = 0; v < 15; v++) {
     const lon = 119.7 + rnd() * 2.5, lat = 21.0 + rnd() * 4.5;
     if (heightM(lon, lat) > 800) continue;
     const cx = wx(lon), cz = wz(lat);
