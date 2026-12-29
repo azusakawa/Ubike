@@ -5,6 +5,8 @@
 ## 🎮 遊戲特色
 
 - **真實地形**：使用 Mapzen Terrarium DEM 資料（z10 瓦片，153 張），收錄台灣全島 1152×2176 個海拔取樣點
+- **真實河川與湖泊**：OpenStreetMap 河川中心線與湖泊／水庫多邊形，轉為貼合地形的 3D 帶狀水面與湖面（1,674 條河川、89 座湖泊水庫）
+- **真實公路與鐵路**：OSM 國道、省道主線與鐵路主線，轉為貼合地形的 3D 路基、路面與鋼軌（22,672 條道路、4,322 條鐵路）
 - **NLSC 建築模型**：整合國家地形資訊中心 3D 建築模型資料（22 個主要城市）
 - **16 個地標**：台北101、故宮、龍山寺、陽明山、北投溫泉、西門町、野柳、太魯閣、阿里山、日月潭、清境、北港朝天宮、赤崁樓、八五天空之塔、垦丁、綠島
 - **環島路線**：預設 16 站環島路線，也可自由漫遊
@@ -49,11 +51,13 @@ node server.js
 ```
 ubike-taiwan/
 ├── index.html          # 遊戲主頁面（三人稱視角、UI、控制）
-├── world.js            # 世界模組（DEM 地形、河川、道路、鐵道、城市、生態）
+├── world.js            # 世界模組（DEM 地形、OSM 河川/湖泊/公路/鐵路）
 ├── nlsc-buildings.js   # NLSC 建築載入器
 ├── server.js           # 本地靜態伺服器（port 8765）
 ├── start.bat           # Windows 啟動腳本
 ├── buildings/          # 22 個城市幾何檔（city_0.bin ~ city_21.bin）
+├── mapdata/
+│   └── osm.json        # OSM 向量資料（河川、湖泊、公路、鐵路；由 tools/bake-osm.js 產生）
 ├── terrain/            # 地形資料
 │   ├── heightmap.bin   # 1152×2176 Float32LE 海拔圖
 │   ├── nlsc_texture.jpg # NLSC 紋理 atlas
@@ -67,8 +71,10 @@ ubike-taiwan/
 │   └── utils/          # BufferGeometryUtils
 └── tools/              # 資料處理工具
     ├── bake-buildings.js    # NLSC 幾何烘焙器
-    ├── verify-baked.js      # 驗證腳本
-    └── probe-*.js           # 探測腳本
+    ├── bake-osm.js          # OSM Overpass 下載、簡化與烘焙器
+    ├── verify-mapdata.js    # mapdata/osm.json 驗證腳本
+    ├── verify-baked.js      # NLSC 幾何驗證腳本
+    └── probe-*.js           # NLSC 服務探測腳本
 ```
 
 ## 🗺️ 座標系統
@@ -96,6 +102,16 @@ wz(lat) = (LAT0 - lat) * DEG2U  // Z 軸（以北为負）
 - **格式**：PerAttributeArray topology，包含 position/normal/uv0/color/region
 - **處理**：下載 22 個城市層級幾何 → 轉換世界座標 → 烘焙為Compact二進位格式
 
+### OSM 河川、湖泊、公路與鐵路
+- **來源**：OpenStreetMap（Overpass API），© OpenStreetMap contributors
+- **擷取範圍**：`20.64,119.53,25.82,122.34`（與地形網格相同，範圍外的點會裁切）
+- **圖層**：`waterway=river`；`natural=water` 與 `waterway=reservoir`（湖泊、水庫）；`highway=motorway|trunk|primary`（不含 `*_link` 匝道）；`railway=rail|light_rail`（排除場站側線 `service` 與非主線 `usage`）
+- **處理**：Douglas–Peucker 簡化（約 100–150 m 容許誤差）→ 經緯度取 4 位小數 → `mapdata/osm.json`（約 1.9 MB）
+- **湖泊水位**：以 DEM 在湖緣與湖心取樣之下三分之一高度估算；執行時在 512 地形網格上對湖緣外 1.25 格內的頂點下挖，避免粗略網格蓋住湖面
+- **3D 呈現**：河川為貼合地形的帶狀水面；湖泊為水平水面多邊形；公路為有厚度與側牆的平頂路基（高於河面，跨河時形成橋面）；鐵路為道床加鋼軌；皆以 `heightAt()` 貼合地形網格
+- **重跑**：`node tools/bake-osm.js`（連線 Overpass）或 `node tools/bake-osm.js --cache <資料夾>`（讀取已下載的 `osm_*.json`）
+- **驗證**：`node tools/verify-mapdata.js`
+
 ### 3D 模型
 - **來源**：16 個地標的 STL 模型 → sculta 轉換為 GLB
 - **格式**：41 個水密部件，總計 ~573K 頂點
@@ -120,6 +136,7 @@ NLSC 資料的 `uv0` 屬性為常數 (0.5, 0.5)，因此使用 `uvRegion` 屬性
 
 - **Three.js**：MIT License
 - **DEM 資料**：Mapzen Terrarium（開放資料）
+- **OpenStreetMap 資料**：© OpenStreetMap contributors，ODbL 1.0
 - **建築模型**：國家地形資訊中心（NLSC）
 - **地標模型**：公開領域資料
 

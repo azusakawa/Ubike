@@ -117,19 +117,6 @@ function loadLandmarks() {
 const ROUTE = ['t101', 'yang', 'yehliu', 'taroko', 'green', 'kenting',
   'sky85', 'chikan', 'beigang', 'qing', 'sunmoon', 'alishan',
   'longshan', 'ximen', 'beitou', 'gugong'];
-const routeMat = new THREE.MeshLambertMaterial({ color: 0x9a9a9a });
-function drawRoutes() {
-  for (let i = 0; i < ROUTE.length; i++) {
-    const a = landmarkPos.find(L => L.id === ROUTE[i]);
-    const b = landmarkPos.find(L => L.id === ROUTE[(i + 1) % ROUTE.length]);
-    if (!a || !b) continue;
-    const dx = b.x - a.x, dz = b.z - a.z, len = Math.hypot(dx, dz);
-    const seg = new THREE.Mesh(new THREE.BoxGeometry(6, 0.2, len), routeMat);
-    seg.position.set((a.x + b.x) / 2, W.heightAt((a.x + b.x) / 2, (a.z + b.z) / 2) + 0.3, (a.z + b.z) / 2);
-    seg.rotation.y = Math.atan2(dx, dz);
-    scene.add(seg);
-  }
-}
 
 // ---------- YouBike ----------
 const bike = new THREE.Group();
@@ -201,41 +188,64 @@ function ringBell() {
 // ---------- minimap ----------
 const mm = document.getElementById('minimap').getContext('2d');
 const MW = 200, MH = 260;
-const mmx = x => (x + 30) / 160 * (MW - 20) + 10;
-const mmz = z => (z + 10) / 250 * (MH - 20) + 10;
+const MM_X0 = -24, MM_Z0 = -4, MM_SX = 132, MM_SZ = 240;
+const mmScale = Math.min((MW - 12) / MM_SX, (MH - 12) / MM_SZ);
+const mmOffX = (MW - MM_SX * mmScale) / 2, mmOffY = (MH - MM_SZ * mmScale) / 2;
+const mmx = x => mmOffX + (x - MM_X0) * mmScale;
+const mmz = z => mmOffY + (z - MM_Z0) * mmScale;
 
-// 地形顏色(依海拔)
 function terrainColor(m) {
-  if (m < 0) return '#1a4a7a';          // 海
-  if (m < 200) return '#4a7a3a';       // 平原/丘陵
-  if (m < 1000) return '#2a5a24';     // 森林
-  if (m < 2000) return '#7a6a4a';    // 高山褐
-  if (m < 3200) return '#8a8a7a';   // 岩灰
-  return '#e8e8f0';                  // 雪
+  if (m < 0) return '#1d4f7a';       // 海
+  if (m < 50) return '#7fae66';      // 平原
+  if (m < 300) return '#5b9149';     // 丘陵
+  if (m < 1200) return '#356b36';    // 森林
+  if (m < 2200) return '#5d6240';    // 霧林
+  if (m < 3000) return '#7c7665';    // 高山岩地
+  if (m < 3550) return '#a7a49e';
+  return '#eceef2';                  // 雪線
+}
+
+let mmBase = null;
+function buildMinimapBase() {
+  const c = document.createElement('canvas'); c.width = MW; c.height = MH;
+  const g = c.getContext('2d');
+  g.fillStyle = '#1d4f7a'; g.fillRect(0, 0, MW, MH);
+  const step = 2;
+  for (let y = 0; y < MH; y += step) for (let x = 0; x < MW; x += step) {
+    const wxv = (x - mmOffX) / mmScale + MM_X0, wzv = (y - mmOffY) / mmScale + MM_Z0;
+    const m = W.heightM(wxv / W.DEG2U + W.LON0, W.LAT0 - wzv / W.DEG2U);
+    g.fillStyle = terrainColor(m); g.fillRect(x, y, step, step);
+  }
+  const map = W.getMapData();
+  // 主要河川
+  g.strokeStyle = 'rgba(120,190,240,0.75)'; g.lineWidth = 0.7; g.lineJoin = 'round';
+  for (const r of map.rivers || []) {
+    if (r[0] < 0.28) continue;
+    g.beginPath();
+    for (let i = 1; i < r.length; i += 2) {
+      const X = mmx(W.wx(r[i])), Y = mmz(W.wz(r[i + 1]));
+      i === 1 ? g.moveTo(X, Y) : g.lineTo(X, Y);
+    }
+    g.stroke();
+  }
+  // 湖泊
+  g.fillStyle = '#3d86bd';
+  for (const L of map.lakes || []) {
+    g.beginPath();
+    for (let i = 0; i < L.p.length; i += 2) {
+      const X = mmx(W.wx(L.p[i])), Y = mmz(W.wz(L.p[i + 1]));
+      i === 0 ? g.moveTo(X, Y) : g.lineTo(X, Y);
+    }
+    g.closePath(); g.fill();
+  }
+  mmBase = c;
 }
 
 function drawMinimap() {
   mm.clearRect(0, 0, MW, MH);
-  // 地形底色(簡化的海拔圖)
-  const step = 4;
-  for (let y = 0; y < MH; y += step) {
-    for (let x = 0; x < MW; x += step) {
-      const lon = (x - 10) / (MW - 20) * 160 - 30;
-      const lat = 25.8 - (y - 10) / (MH - 20) * 250;
-      const m = W.heightM(lon, lat);
-      mm.fillStyle = terrainColor(m);
-      mm.fillRect(x, y, step, step);
-    }
-  }
-  // 海岸/島廓
-  mm.strokeStyle = '#7fd4ff'; mm.lineWidth = 1.5; mm.beginPath();
-  W.COAST.forEach(([lo, la], i) => {
-    const x = mmx(W.wx(lo)), y = mmz(W.wz(la));
-    i === 0 ? mm.moveTo(x, y) : mm.lineTo(x, y);
-  });
-  mm.closePath(); mm.stroke();
+  if (mmBase) mm.drawImage(mmBase, 0, 0);
   // 路線
-  mm.strokeStyle = '#ffd54a'; mm.lineWidth = 2; mm.beginPath();
+  mm.strokeStyle = '#ffd54a'; mm.lineWidth = 1.8; mm.beginPath();
   ROUTE.forEach((id, i) => {
     const L = landmarkPos.find(p => p.id === id);
     if (!L) return;
@@ -244,10 +254,10 @@ function drawMinimap() {
   mm.closePath(); mm.stroke();
   // 城市
   mm.fillStyle = '#fff';
-  for (const [cl, ca] of W.CITY) { mm.beginPath(); mm.arc(mmx(W.wx(cl)), mmz(W.wz(ca)), 2, 0, 7); mm.fill(); }
+  for (const [cl, ca] of W.CITY) { mm.beginPath(); mm.arc(mmx(W.wx(cl)), mmz(W.wz(ca)), 1.6, 0, 7); mm.fill(); }
   // 玩家
   mm.fillStyle = '#ff4f4f';
-  mm.beginPath(); mm.arc(mmx(px), mmz(pz), 4, 0, 7); mm.fill();
+  mm.beginPath(); mm.arc(mmx(px), mmz(pz), 3.5, 0, 7); mm.fill();
 }
 
 // ---------- 主循環 ----------
@@ -314,14 +324,15 @@ addEventListener('resize', () => {
 let waterMesh = null;
 (async () => {
   lbar.style.width = '20%';
-  await W.loadDEM();
-  lbar.style.width = '60%';
+  await Promise.all([W.loadDEM(), W.loadMapData()]);
+  lbar.style.width = '55%';
   W.buildTerrain(scene);
   waterMesh = W.buildWater(scene);
   W.buildRivers(scene);
+  W.buildLakes(scene);
   W.buildRoads(scene);
-  W.buildEcology(scene);
-  drawRoutes();
+  W.buildRails(scene);
+  buildMinimapBase();
   lbar.style.width = '75%';
   await loadBuildings(scene); // NLSC 3D building models (all cities, baked local)
   lbar.style.width = '90%';
