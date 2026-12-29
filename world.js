@@ -57,11 +57,11 @@ export async function loadMapData() {
 export function getMapData() { return mapData; }
 
 // ---------- 世界座標系 ----------
-// 1 世界單位水平 ≈ 2.25 km、垂直 = 111 m → 地形起伏誇張約 20×;道路/河寬用相近比例,避免在島尺度消失
+// 1 世界單位水平 ≈ 2.25 km、垂直 = 222 m → 地形起伏誇張約 10×;道路/河寬用相近比例,避免在島尺度消失
 export const LON0 = 120.0, LAT0 = 25.8, DEG2U = 45;
 export const wx = lon => (lon - LON0) * DEG2U;
 export const wz = lat => (LAT0 - lat) * DEG2U;
-export const V_SCALE = 0.009;
+export const V_SCALE = 0.0045;
 const BOUNDS = { lonW: 119.53, lonE: 122.34, latN: 25.82, latS: 20.64 };
 let TG = null, TX = 0, TY = 0; // 地形網格高度(公尺),layout: iy=0 南 → iy=TY 北;row stride = TX+1
 

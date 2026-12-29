@@ -1,8 +1,8 @@
-// Verify coordinate conversion
+﻿// Verify coordinate conversion
 const LON0 = 120.0, LAT0 = 25.8, DEG2U = 45;
 const wx = lon => (lon - LON0) * DEG2U;
 const wz = lat => (LAT0 - lat) * DEG2U;
-const V_SCALE = 0.009;
+const V_SCALE = 0.0045;
 
 // node 0 mbs
 const mbs = [121.561350, 25.084326, 1013.78998, 16880.83175];

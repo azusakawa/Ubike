@@ -1,4 +1,4 @@
-// nlsc-buildings.js — NLSC I3S building model integration
+﻿// nlsc-buildings.js ??NLSC I3S building model integration
 // Decodes I3S MeshPyramid geometry and places buildings in the world
 
 import * as THREE from 'three';
@@ -9,7 +9,7 @@ const BASE = 'https://i3s.nlsc.gov.tw/building/i3s/SceneServer';
 const LON0 = 120.0, LAT0 = 25.8, DEG2U = 45;
 const wx = lon => (lon - LON0) * DEG2U;
 const wz = lat => (LAT0 - lat) * DEG2U;
-const V_SCALE = 0.009; // world units per meter
+const V_SCALE = 0.0045; // world units per meter
 
 async function fetchBinary(url) {
   const r = await fetch(url, { headers: { Accept: 'application/octet-stream' } });

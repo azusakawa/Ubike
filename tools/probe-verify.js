@@ -1,8 +1,8 @@
-// Verify coordinate transform: decode node 0 geometry, check building positions vs attributes
+﻿// Verify coordinate transform: decode node 0 geometry, check building positions vs attributes
 const https = require('https'), zlib = require('zlib');
 function get(url) { return new Promise((res, rej) => { https.get(url, { headers: { Accept: 'application/octet-stream' } }, r => { const c = []; r.on('data', d => c.push(d)); r.on('end', () => { let b = Buffer.concat(c); if (r.headers['content-encoding'] === 'gzip') b = zlib.gunzipSync(b); res(b); }); }).on('error', rej); }); }
 const BASE = 'https://i3s.nlsc.gov.tw/building/i3s/SceneServer';
-const LON0 = 120.0, LAT0 = 25.8, DEG2U = 45, V_SCALE = 0.009;
+const LON0 = 120.0, LAT0 = 25.8, DEG2U = 45, V_SCALE = 0.0045;
 
 (async () => {
   // node 0 mbs

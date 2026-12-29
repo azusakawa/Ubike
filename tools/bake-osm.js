@@ -107,7 +107,7 @@ function stitchRings(geoms) {
   return rings;
 }
 
-// ---------- widths (world units; same ~20x relief exaggeration as V_SCALE) ----------
+// ---------- widths (world units; same ~10x relief exaggeration as V_SCALE) ----------
 const RIVER_W = {
   '濁水溪': 0.95, '高屏溪': 0.85, '淡水河': 0.6, '大甲溪': 0.55, '大安溪': 0.5, '烏溪': 0.55, '大肚溪': 0.55,
   '曾文溪': 0.5, '蘭陽溪': 0.45, '花蓮溪': 0.42, '卑南溪': 0.42, '秀姑巒溪': 0.38, '北港溪': 0.36,

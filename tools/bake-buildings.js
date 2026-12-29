@@ -1,12 +1,12 @@
-// bake-buildings.js — download NLSC building geometry per city, decode, convert to world coords, write compact binary
-// Output format per city: [vcount u32][positions f32×3][uvs f32×2][colors u8×4]
+﻿// bake-buildings.js ??download NLSC building geometry per city, decode, convert to world coords, write compact binary
+// Output format per city: [vcount u32][positions f32?3][uvs f32?2][colors u8?4]
 const https = require('https'), zlib = require('zlib'), fs = require('fs'), path = require('path');
 function get(url) { return new Promise((res, rej) => { https.get(url, { headers: { Accept: 'application/octet-stream' } }, r => { const c = []; r.on('data', d => c.push(d)); r.on('end', () => { let b = Buffer.concat(c); if (r.headers['content-encoding'] === 'gzip') b = zlib.gunzipSync(b); res(b); }); }).on('error', rej); }); }
 const BASE = 'https://i3s.nlsc.gov.tw/building/i3s/SceneServer';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // world coordinate system (matches world.js)
-const LON0 = 120.0, LAT0 = 25.8, DEG2U = 45, V_SCALE = 0.009;
+const LON0 = 120.0, LAT0 = 25.8, DEG2U = 45, V_SCALE = 0.0045;
 
 function decodeGeometry(buf) {
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
@@ -15,7 +15,7 @@ function decodeGeometry(buf) {
   const normOff = posOff + vcount * 3 * 4;
   const uvOff = normOff + vcount * 3 * 4;
   const colOff = uvOff + vcount * 2 * 4;
-  const regOff = colOff + vcount * 4; // color is u8×4 = 4 bytes/vertex
+  const regOff = colOff + vcount * 4; // color is u8?4 = 4 bytes/vertex
 
   const positions = new Float32Array(vcount * 3);
   const normals = new Float32Array(vcount * 3);
@@ -84,7 +84,7 @@ function decodeGeometry(buf) {
       await sleep(200);
     }
 
-    // write compact binary: [vcount u32][reserved u32][positions f32×3][uvs f32×2][colors u8×4]
+    // write compact binary: [vcount u32][reserved u32][positions f32?3][uvs f32?2][colors u8?4]
     const outPath = path.join(outDir, 'city_' + L + '.bin');
     const header = Buffer.alloc(8);
     header.writeUInt32LE(totalVerts, 0);
