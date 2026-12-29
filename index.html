@@ -51,7 +51,6 @@
 </script>
 <script type="module">
 import * as THREE from 'three';
-import { GLTFLoader } from './vendor/loaders/GLTFLoader.js';
 import * as W from './world.js';
 import { loadBuildings } from './nlsc-buildings.js';
 
@@ -87,31 +86,8 @@ const NAME = {
   sunmoon: '日月潭', qing: '清境', beigang: '北港朝天宮',
   chikan: '赤崁樓', sky85: '八五天空之塔', kenting: '垦丁', green: '綠島',
 };
-const S_MODEL = 0.5;
-const landmarkGroups = {};
-const landmarkPos = [];
-function loadLandmarks() {
-  return new Promise(res => {
-    new GLTFLoader().load('models/taiwan.glb', gltf => {
-      for (const node of gltf.scene.children) {
-        const id = node.name.split('_')[0];
-        if (!GEO[id]) continue;
-        if (!landmarkGroups[id]) {
-          const g = new THREE.Group();
-          g.scale.setScalar(S_MODEL);
-          const [lat, lon] = GEO[id];
-          const x = W.wx(lon), z = W.wz(lat);
-          g.position.set(x, W.heightAt(x, z), z);
-          scene.add(g);
-          landmarkGroups[id] = g;
-          landmarkPos.push({ id, x, z });
-        }
-        landmarkGroups[id].add(node);
-      }
-      res();
-    }, undefined, () => res());
-  });
-}
+// 景點座標只作 HUD/小地圖標記；3D 外觀由真實地形、OSM 與 NLSC 建築呈現
+const landmarkPos = Object.entries(GEO).map(([id, [lat, lon]]) => ({ id, x: W.wx(lon), z: W.wz(lat) }));
 
 // ---------- 路線 ----------
 const ROUTE = ['t101', 'yang', 'yehliu', 'taroko', 'green', 'kenting',
@@ -144,7 +120,7 @@ let firstPerson = false;
 let heading = 0, speed = 0;
 let px = W.wx(121.565), pz = W.wz(25.033);
 let viewYaw = 0, viewPitch = 0;
-let tpYaw = 0, tpPitch = 0.35, tpDist = 7;
+let tpYaw = 0, tpPitch = 0.8, tpDist = 7;
 let locked = false;
 renderer.domElement.addEventListener('click', () => renderer.domElement.requestPointerLock());
 document.addEventListener('pointerlockchange', () => locked = document.pointerLockElement === renderer.domElement);
@@ -297,9 +273,15 @@ function animate() {
     bike.visible = true;
   } else {
     const ay = heading + tpYaw, ap = tpPitch;
-    const cx = px - Math.sin(ay) * Math.cos(ap) * tpDist;
-    const cz = pz - Math.cos(ay) * Math.cos(ap) * tpDist;
-    camera.position.lerp(new THREE.Vector3(cx, py + 1.2 + Math.sin(ap) * tpDist, cz), 0.12);
+    const dx = -Math.sin(ay) * Math.cos(ap), dz = -Math.cos(ay) * Math.cos(ap), dy = Math.sin(ap);
+    // 相機避開地形: 視線被山脊擋住時把相機沿視線拉近
+    let dist = tpDist;
+    for (let s = 0.4; s <= tpDist; s += 0.2) {
+      if (W.heightAt(px + dx * s, pz + dz * s) > py + 1.2 + dy * s - 0.2) { dist = Math.max(0.8, s - 0.2); break; }
+    }
+    const cx = px + dx * dist, cz = pz + dz * dist;
+    const cy = Math.max(py + 1.2 + dy * dist, W.heightAt(cx, cz) + 0.25);
+    camera.position.lerp(new THREE.Vector3(cx, cy, cz), 0.12);
     camera.lookAt(px, py + 1.2, pz);
   }
 
@@ -335,8 +317,6 @@ let waterMesh = null;
   buildMinimapBase();
   lbar.style.width = '75%';
   await loadBuildings(scene); // NLSC 3D building models (all cities, baked local)
-  lbar.style.width = '90%';
-  await loadLandmarks();
   lbar.style.width = '100%';
   const ld = document.getElementById('loading');
   ld.style.opacity = 0;

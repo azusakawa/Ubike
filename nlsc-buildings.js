@@ -48,10 +48,10 @@ export async function loadBuildings(scene) {
   group.name = 'nlsc_buildings';
   let totalVerts = 0;
   
-  // load the texture atlas
+  // NLSC atlas rows are top-down; default flipY would make ~10% of vertices sample the black bottom strip
   const texture = await new Promise((resolve) => {
     const loader = new THREE.TextureLoader();
-    loader.load('terrain/nlsc_texture.jpg', resolve, undefined, () => resolve(null));
+    loader.load('terrain/nlsc_texture.jpg', tex => { tex.flipY = false; tex.needsUpdate = true; resolve(tex); }, undefined, () => resolve(null));
   });
   
   const tasks = [];
