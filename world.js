@@ -126,6 +126,33 @@ function surfaceY(x, z, deck) {
 // 以下顏色代碼皆以 sRGB 撰寫(設計工具所見);Three.js 頂點色為線性,寫入前轉換
 const s2l = v => v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
 const srgb = a => a.map(s2l);
+
+// ---------- 地覆變化 ----------
+// OSM 土地-util 多邊形全島fetch需30-70MB(都會區0.1°框即2.3MB),且在370m/格下僅成粗塊;
+// 改以海拔+坡度+位置的多倍频値-noise 直接產生地覆色塊,避免巨量下載
+function hash2(x, y) { const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453; return s - Math.floor(s); }
+function vnoise(x, y) { // 値-noise,bilinear smooth
+  const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
+  const ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+  const a = hash2(ix, iy), b = hash2(ix + 1, iy), c = hash2(ix, iy + 1), d = hash2(ix + 1, iy + 1);
+  return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+}
+function fbm(x, y, oct) { // multi-octave fractal noise,回傳 [0,1]
+  let v = 0, amp = 0.5, f = 1, tot = 0;
+  for (let i = 0; i < oct; i++) { v += amp * vnoise(x * f, y * f); tot += amp; amp *= 0.5; f *= 2.1; }
+  return v / tot;
+}
+// 地覆色盤(以海拔/坡度/位置變化):較前版加入橄榄/枯黄/灰調,避免全綠單色
+const LANDCOVER = {
+  paddy:  [0.48, 0.64, 0.20], // 稻田( Growing season亮綠)
+  field:  [0.52, 0.50, 0.26], // 旱田/剛收割(橄榄黄绿)
+  grass:  [0.44, 0.52, 0.28], // 草原/牧地
+  forest: [0.12, 0.32, 0.14], // 森林深綠
+  scrub:  [0.36, 0.40, 0.24], // 灌叢
+  dry:    [0.56, 0.50, 0.30], // 乾季枯黃
+  rock:   [0.48, 0.46, 0.43], // 裸岩
+  urban:  [0.52, 0.52, 0.50], // 都市灰(低海拔平緩)
+};
 function baseTerrainColor(m) {
   if (m < 0) return [0.08, 0.24, 0.42];          // 海床
   if (m < 50) return [0.52, 0.66, 0.38];         // 平原
@@ -180,7 +207,7 @@ export function buildTerrain(scene, segX = 768, segY = 1536) {
     const i = iy * RX + ix;
     pos.setXYZ(i, wx(lonW + ix * cw), TG[i] * V_SCALE, wz(latS + iy * ch));
   }
-  // 依海拔 + 坡度 + 低頻擾動上色(頂點數值 = 公尺)
+  // 依海拔 + 坡度 + 地覆(位置噪声)上色;地覆色塊打破均一流綠(頂點數值 = 公尺)
   const col = new Float32Array(pos.count * 3);
   const cellLonM = (rl / segX) * 111320, cellLatM = (rt / segY) * 111320;
   for (let iy = 0; iy < RY; iy++) {
@@ -188,16 +215,27 @@ export function buildTerrain(scene, segX = 768, segY = 1536) {
     for (let ix = 0; ix < RX; ix++) {
       const i = iy * RX + ix, m = TG[i];
       let c = baseTerrainColor(m);
-      if (m > 120) {
+      if (m >= 0) {
         const lon = lonW + (ix / segX) * rl;
         const hx1 = TG[iy * RX + Math.min(segX, ix + 1)], hx0 = TG[iy * RX + Math.max(0, ix - 1)];
         const hy1 = TG[Math.min(segY, iy + 1) * RX + ix], hy0 = TG[Math.max(0, iy - 1) * RX + ix];
         const slope = Math.atan(Math.hypot((hx1 - hx0) / (2 * cellLonM * cosLat), (hy1 - hy0) / (2 * cellLatM)));
-        const rockMix = Math.max(0, Math.min(1, (slope - 0.55) / 0.6)) * (m > 700 ? 0.65 : 0.3);
-        const rock = m > 900 ? [0.47, 0.45, 0.41] : [0.30, 0.38, 0.27];
+        // 地覆: 低海拔平緩=稻田/旱田/都市,中海拔=森林/草原,陡坡=灌叢,高海拔=枯黃
+        const n = fbm(lon * 6.0, lat * 6.0, 4);
+        const n2 = fbm(lon * 1.3 + 50, lat * 1.3 + 50, 3);
+        let lc;
+        if (m < 300) {
+          // 低海拔: 稻田/旱田/都市/草原混合(都市與旱田由較大尺度噪声決定)
+          lc = slope < 0.3 ? (n2 > 0.62 ? LANDCOVER.urban : (n > 0.5 ? LANDCOVER.paddy : LANDCOVER.field)) : LANDCOVER.grass;
+        } else if (m < 1200) lc = n > 0.5 ? LANDCOVER.forest : LANDCOVER.grass;
+        else if (m < 2200) lc = LANDCOVER.scrub;
+        else lc = LANDCOVER.dry;
+        const lcMix = 0.55 + 0.3 * n;
+        c = [c[0] + (lc[0] - c[0]) * lcMix, c[1] + (lc[1] - c[1]) * lcMix, c[2] + (lc[2] - c[2]) * lcMix];
+        // 陡坡趨勢向裸岩
+        const rockMix = Math.max(0, Math.min(1, (slope - 0.5) / 0.6)) * (m > 700 ? 0.6 : 0.3);
+        const rock = m > 900 ? [0.47, 0.45, 0.41] : [0.32, 0.38, 0.28];
         c = [c[0] + (rock[0] - c[0]) * rockMix, c[1] + (rock[1] - c[1]) * rockMix, c[2] + (rock[2] - c[2]) * rockMix];
-        const n = 1 + 0.055 * Math.sin(lon * 17.3 + lat * 9.1) + 0.035 * Math.sin(lon * 41.7 - lat * 27.3);
-        c = c.map(v => Math.min(1, v * n));
       }
       col[i * 3] = s2l(c[0]); col[i * 3 + 1] = s2l(c[1]); col[i * 3 + 2] = s2l(c[2]);
     }
