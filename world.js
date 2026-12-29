@@ -63,7 +63,7 @@ export const wx = lon => (lon - LON0) * DEG2U;
 export const wz = lat => (LAT0 - lat) * DEG2U;
 export const V_SCALE = 0.009;
 const BOUNDS = { lonW: 119.53, lonE: 122.34, latN: 25.82, latS: 20.64 };
-let TG = null, TS = 0; // 地形網格高度(公尺),layout: iy=0 南 → iy=SEG 北
+let TG = null, TX = 0, TY = 0; // 地形網格高度(公尺),layout: iy=0 南 → iy=TY 北;row stride = TX+1
 
 // 與 buildTerrain 網格三角形完全一致的高度插值,讓自行車/地標/緯帶貼合渲染地形
 export function heightAt(x, z) {
@@ -71,12 +71,12 @@ export function heightAt(x, z) {
   if (!TG) return heightM(lon, lat) * V_SCALE;
   const u = Math.max(0, Math.min(1, (lon - BOUNDS.lonW) / (BOUNDS.lonE - BOUNDS.lonW)));
   const v = Math.max(0, Math.min(1, (lat - BOUNDS.latS) / (BOUNDS.latN - BOUNDS.latS)));
-  const S = TS, N = S + 1;
-  const gx = Math.min(S, u * S), gy = Math.min(S, v * S);
-  const ix = Math.min(S - 1, Math.floor(gx)), iy = Math.min(S - 1, Math.floor(gy));
+  const S = TX, T = TY, RX = S + 1;
+  const gx = Math.min(S, u * S), gy = Math.min(T, v * T);
+  const ix = Math.min(S - 1, Math.floor(gx)), iy = Math.min(T - 1, Math.floor(gy));
   const fx = gx - ix, fy = gy - iy;
-  const a = TG[iy * N + ix], b = TG[(iy + 1) * N + ix];
-  const c = TG[(iy + 1) * N + ix + 1], d = TG[iy * N + ix + 1];
+  const a = TG[iy * RX + ix], b = TG[(iy + 1) * RX + ix];
+  const c = TG[(iy + 1) * RX + ix + 1], d = TG[iy * RX + ix + 1];
   const m = fx + fy <= 1 ? a + (d - a) * fx + (b - a) * fy : c + (b - c) * (1 - fx) + (d - c) * (1 - fy);
   return m * V_SCALE;
 }
@@ -134,14 +134,14 @@ function baseTerrainColor(m) {
   return [0.93, 0.94, 0.97];                     // 雪線以上
 }
 
-export function buildTerrain(scene, SEG = 512) {
+export function buildTerrain(scene, segX = 768, segY = 1536) {
   const { lonW, lonE, latN, latS } = BOUNDS;
-  const rl = lonE - lonW, rt = latN - latS, cw = rl / SEG, ch = rt / SEG;
-  const geo = new THREE.PlaneGeometry(1, 1, SEG, SEG);
-  const N = SEG + 1, pos = geo.attributes.position;
-  TG = new Float32Array(N * N); TS = SEG;
-  for (let iy = 0; iy < N; iy++) for (let ix = 0; ix < N; ix++) TG[iy * N + ix] = heightM(lonW + ix * cw, latS + iy * ch);
-  // 挖出湖盆: 512 網格比多數湖窄, 對湖緣 1.25 格內的頂點一併下挖, 避免相鄰三角形蓋住水面
+  const rl = lonE - lonW, rt = latN - latS, cw = rl / segX, ch = rt / segY;
+  const geo = new THREE.PlaneGeometry(1, 1, segX, segY);
+  const RX = segX + 1, RY = segY + 1, pos = geo.attributes.position;
+  TG = new Float32Array(RX * RY); TX = segX; TY = segY;
+  for (let iy = 0; iy < RY; iy++) for (let ix = 0; ix < RX; ix++) TG[iy * RX + ix] = heightM(lonW + ix * cw, latS + iy * ch);
+  // 挖出湖盆: 地形網格比多數湖窄, 對湖緣 1.25 格內的頂點一併下挖, 避免相鄰三角形蓋住水面
   const R = 1.25, R2 = R * R;
   for (const L of mapData.lakes || []) {
     const n = L.p.length / 2, sx = new Float64Array(n + 1), sy = new Float64Array(n + 1);
@@ -152,8 +152,8 @@ export function buildTerrain(scene, SEG = 512) {
       x0 = Math.min(x0, sx[i]); x1 = Math.max(x1, sx[i]); y0 = Math.min(y0, sy[i]); y1 = Math.max(y1, sy[i]);
     }
     const cut = (L.l || 0) - 20;
-    const gx0 = Math.max(0, Math.floor(x0 - R)), gx1 = Math.min(SEG, Math.ceil(x1 + R));
-    const gy0 = Math.max(0, Math.floor(y0 - R)), gy1 = Math.min(SEG, Math.ceil(y1 + R));
+    const gx0 = Math.max(0, Math.floor(x0 - R)), gx1 = Math.min(segX, Math.ceil(x1 + R));
+    const gy0 = Math.max(0, Math.floor(y0 - R)), gy1 = Math.min(segY, Math.ceil(y1 + R));
     for (let gy = gy0; gy <= gy1; gy++) for (let gx = gx0; gx <= gx1; gx++) {
       let hit = false;
       for (let i = 0; i < n; i++) { // 湖內(格點座標 even-odd)
@@ -170,25 +170,25 @@ export function buildTerrain(scene, SEG = 512) {
         }
         hit = md < R2;
       }
-      if (hit) { const k = gy * N + gx; if (cut < TG[k]) TG[k] = cut; }
+      if (hit) { const k = gy * RX + gx; if (cut < TG[k]) TG[k] = cut; }
     }
   }
-  for (let iy = 0; iy < N; iy++) for (let ix = 0; ix < N; ix++) {
-    const i = iy * N + ix;
+  for (let iy = 0; iy < RY; iy++) for (let ix = 0; ix < RX; ix++) {
+    const i = iy * RX + ix;
     pos.setXYZ(i, wx(lonW + ix * cw), TG[i] * V_SCALE, wz(latS + iy * ch));
   }
   // 依海拔 + 坡度 + 低頻擾動上色(頂點數值 = 公尺)
   const col = new Float32Array(pos.count * 3);
-  const cellLonM = (rl / SEG) * 111320, cellLatM = (rt / SEG) * 111320;
-  for (let iy = 0; iy < N; iy++) {
-    const lat = latS + (iy / SEG) * rt, cosLat = Math.cos(lat * Math.PI / 180);
-    for (let ix = 0; ix < N; ix++) {
-      const i = iy * N + ix, m = TG[i];
+  const cellLonM = (rl / segX) * 111320, cellLatM = (rt / segY) * 111320;
+  for (let iy = 0; iy < RY; iy++) {
+    const lat = latS + (iy / segY) * rt, cosLat = Math.cos(lat * Math.PI / 180);
+    for (let ix = 0; ix < RX; ix++) {
+      const i = iy * RX + ix, m = TG[i];
       let c = baseTerrainColor(m);
       if (m > 120) {
-        const lon = lonW + (ix / SEG) * rl;
-        const hx1 = TG[iy * N + Math.min(SEG, ix + 1)], hx0 = TG[iy * N + Math.max(0, ix - 1)];
-        const hy1 = TG[Math.min(SEG, iy + 1) * N + ix], hy0 = TG[Math.max(0, iy - 1) * N + ix];
+        const lon = lonW + (ix / segX) * rl;
+        const hx1 = TG[iy * RX + Math.min(segX, ix + 1)], hx0 = TG[iy * RX + Math.max(0, ix - 1)];
+        const hy1 = TG[Math.min(segY, iy + 1) * RX + ix], hy0 = TG[Math.max(0, iy - 1) * RX + ix];
         const slope = Math.atan(Math.hypot((hx1 - hx0) / (2 * cellLonM * cosLat), (hy1 - hy0) / (2 * cellLatM)));
         const rockMix = Math.max(0, Math.min(1, (slope - 0.55) / 0.6)) * (m > 700 ? 0.65 : 0.3);
         const rock = m > 900 ? [0.47, 0.45, 0.41] : [0.30, 0.38, 0.27];

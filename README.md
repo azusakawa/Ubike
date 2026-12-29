@@ -87,7 +87,7 @@ wz(lat) = (LAT0 - lat) * DEG2U  // Z 軸（以北为負）
 ```
 
 - **世界邊界**：lonW=119.53, lonE=122.34, latN=25.82, latS=20.64
-- **地形網格**：512×512 頂點，V_SCALE=0.009
+- **地形網格**：768×1536 網格（約 370×400 m/格，接近 DEM 解析度），V_SCALE=0.009
 
 ## 📊 資料來源
 
@@ -107,7 +107,7 @@ wz(lat) = (LAT0 - lat) * DEG2U  // Z 軸（以北为負）
 - **擷取範圍**：`20.64,119.53,25.82,122.34`（與地形網格相同，範圍外的點會裁切）
 - **圖層**：`waterway=river`；`natural=water` 與 `waterway=reservoir`（湖泊、水庫）；`highway=motorway|trunk|primary`（不含 `*_link` 匝道）；`railway=rail|light_rail`（排除場站側線 `service` 與非主線 `usage`）
 - **處理**：Douglas–Peucker 簡化（約 100–150 m 容許誤差）→ 經緯度取 4 位小數 → `mapdata/osm.json`（約 1.9 MB）
-- **湖泊水位**：以 DEM 在湖緣與湖心取樣之下三分之一高度估算；執行時在 512 地形網格上對湖緣外 1.25 格內的頂點下挖，避免粗略網格蓋住湖面
+- **湖泊水位**：以 DEM 在湖緣與湖心取樣之下三分之一高度估算；執行時在 768×1536 地形網格上對湖緣外 1.25 格內的頂點下挖，避免粗略網格蓋住湖面
 - **3D 呈現**：河川為貼合地形的帶狀水面；湖泊為水平水面多邊形；公路為細帶狀路面（國道 0.06、省道 0.045、主要道路 0.032 世界單位寬，高於河面形成跨河橋面）；鐵路為細道床（0.055）加鋼軌（0.02）；皆以 `heightAt()` 貼合地形網格
 - **重跑**：`node tools/bake-osm.js`（連線 Overpass）或 `node tools/bake-osm.js --cache <資料夾>`（讀取已下載的 `osm_*.json`）
 - **驗證**：`node tools/verify-mapdata.js`
