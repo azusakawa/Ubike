@@ -1,0 +1,247 @@
+// world.js — 真實 DEM 地形 + 世界建設(河川/道路/鐵道/城市/生態)
+// DEM:Mapzen Terrarium(z8,8 張 256×256 PNG),decode: h = R*256 + G + B/256 - 32768 (m)
+import * as THREE from 'three';
+
+// ---------- DEM(單一二元.heightmap,1152×2176,單位:公尺)----------
+// 資料源:z10 terrarium 瓦片(153 張,2304×4352)→ 2× box 降取樣 → terrain/heightmap.bin
+// 格式:[0..3] 寬(Uint32LE) [4..7] 高(Uint32LE) [8..] Float32LE 海拔(公尺),row-major
+const HM_W = 1152, HM_H = 2176;
+const WM_X0 = 851 * 256, WM_Y0 = 435 * 256; // Web Mercator 像素原點(z10 瓦片grid)
+const WM_PX = 262144;                      // z10 Web Mercator 總像素(2^10 × 256)
+let hm = null;
+
+export async function loadDEM() {
+  const buf = await (await fetch('terrain/heightmap.bin')).arrayBuffer();
+  const dv = new DataView(buf);
+  const w = dv.getUint32(0, true), h = dv.getUint32(4, true);
+  if (w !== HM_W || h !== HM_H) console.warn('heightmap size mismatch', w, h, 'expected', HM_W, HM_H);
+  hm = new Float32Array(buf, 8, HM_W * HM_H);
+}
+
+// 雙線性取樣 heightmap(回傳公尺)
+function g(px, py) {
+  px = px < 0 ? 0 : px > HM_W - 1 ? HM_W - 1 : px;
+  py = py < 0 ? 0 : py > HM_H - 1 ? HM_H - 1 : py;
+  return hm[py * HM_W + px];
+}
+
+export function heightM(lon, lat) {
+  if (!hm) return 0;
+  const X = (lon + 180) / 360 * WM_PX;
+  const s = Math.sin(lat * Math.PI / 180);
+  const Y = (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * WM_PX;
+  // Web Mercator 像素 → heightmap 像素(heightmap 為 z10 grid 的 2× 降取樣)
+  const px = (X - WM_X0) / 2, py = (Y - WM_Y0) / 2;
+  const x0 = Math.floor(px), y0 = Math.floor(py);
+  const fx = px - x0, fy = py - y0;
+  return g(x0, y0) * (1 - fx) * (1 - fy) + g(x0 + 1, y0) * fx * (1 - fy) +
+    g(x0, y0 + 1) * (1 - fx) * fy + g(x0 + 1, y0 + 1) * fx * fy;
+}
+
+// ---------- 海岸線 polygon(經緯,近似真實輪廓,供 minimap)----------
+export const COAST = [
+  [122.0, 25.3], [121.9, 25.0], [121.75, 24.75], [121.6, 24.3], [121.4, 23.9],
+  [121.2, 23.4], [121.1, 22.9], [120.95, 22.4], [120.85, 21.95], [120.6, 21.9],
+  [120.4, 22.2], [120.2, 22.6], [120.1, 23.0], [120.05, 23.5], [120.2, 24.0],
+  [120.4, 24.5], [120.7, 25.0], [121.1, 25.2], [121.6, 25.3],
+];
+
+// ---------- 世界座標系(經緯 → 世界單位,equirectangular)----------
+export const LON0 = 120.0, LAT0 = 25.8, DEG2U = 45;
+export const wx = lon => (lon - LON0) * DEG2U;
+export const wz = lat => (LAT0 - lat) * DEG2U;
+export const V_SCALE = 0.009; // 世界單位/公尺(垂直 exaggeration ~12×,山勢寫實)
+export const heightAt = (x, z) => heightM(x / DEG2U + LON0, LAT0 - z / DEG2U) * V_SCALE;
+
+// ---------- 地形網格 ----------
+export function buildTerrain(scene, SEG = 512) {
+  const lonW = 119.53, lonE = 122.34, latN = 25.82, latS = 20.64;
+  const geo = new THREE.PlaneGeometry(1, 1, SEG, SEG);
+  // 直接把每個頂點放到真實世界座標,避免 translate 對齊錯誤
+  const pos = geo.attributes.position;
+  const col = new Float32Array(pos.count * 3);
+  for (let i = 0; i < pos.count; i++) {
+    const u = pos.getX(i) + 0.5; // [0,1]  west→east
+    const v = pos.getY(i) + 0.5; // [0,1]  north→south
+    const lon = lonW + u * (lonE - lonW);
+    const lat = latN - v * (latN - latS);
+    const m = heightM(lon, lat);
+    pos.setXYZ(i, wx(lon), m * V_SCALE, wz(lat));
+    let c;
+    if (m < 0) c = [0.10, 0.30, 0.55];          // 海
+    else if (m < 200) c = [0.42, 0.66, 0.30];   // 平原/丘陵
+    else if (m < 1000) c = [0.25, 0.50, 0.24];  // 森林
+    else if (m < 2000) c = [0.45, 0.42, 0.28];  // 高山褐
+    else if (m < 3200) c = [0.52, 0.50, 0.46];  // 岩灰
+    else c = [0.93, 0.93, 0.96];                // 雪
+    col[i * 3] = c[0]; col[i * 3 + 1] = c[1]; col[i * 3 + 2] = c[2];
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  geo.computeVertexNormals();
+  const mesh = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ vertexColors: true }));
+  scene.add(mesh);
+  return mesh;
+}
+
+// ---------- 水面(海/湖)----------
+export function buildWater(scene) {
+  const water = new THREE.Mesh(
+    new THREE.PlaneGeometry(400, 500),
+    new THREE.MeshLambertMaterial({ color: 0x2a6fb0, transparent: true, opacity: 0.75 })
+  );
+  water.rotation.x = -Math.PI / 2;
+  water.position.y = 0.02;
+  scene.add(water);
+  return water;
+}
+
+// ---------- 河川(沿河谷的藍色帶狀)----------
+export function buildRivers(scene) {
+  const mat = new THREE.MeshLambertMaterial({ color: 0x3d8fbf });
+  const RIVERS = [
+    [[121.0, 23.95], [120.7, 23.85], [120.4, 23.75], [120.1, 23.65]], // 濁水溪
+    [[120.9, 23.2], [120.5, 22.95], [120.2, 22.7]],                   // 高屏溪
+    [[121.4, 24.0], [121.2, 23.9], [121.0, 23.8]],                     // 清水溪
+    [[121.7, 24.3], [121.5, 24.1], [121.3, 24.0]],                     // 和平溪
+    [[121.6, 24.6], [121.4, 24.5], [121.2, 24.4]],                     // 蘭陽溪
+    [[120.7, 24.3], [120.5, 24.2], [120.3, 24.1]],                     // 大甲溪
+    [[120.6, 24.0], [120.4, 23.9], [120.2, 23.8]],                     // 大安溪
+    [[120.8, 23.6], [120.6, 23.5], [120.3, 23.4]],                     // 北港溪
+  ];
+  for (const pts of RIVERS) {
+    for (let i = 0; i < pts.length - 1; i++) {
+      const [a, b] = [pts[i], pts[i + 1]];
+      const ax = wx(a[0]), az = wz(a[1]), bx = wx(b[0]), bz = wz(b[1]);
+      const len = Math.hypot(bx - ax, bz - az);
+      const m = new THREE.Mesh(new THREE.BoxGeometry(2.5, 0.25, len), mat);
+      m.position.set((ax + bx) / 2, heightAt((ax + bx) / 2, (az + bz) / 2) + 0.35, (az + bz) / 2);
+      m.rotation.y = Math.atan2(bx - ax, bz - az);
+      scene.add(m);
+    }
+  }
+}
+
+// ---------- 道路/鐵道網(連接城市)----------
+let _seed = 42;
+const rnd = () => (_seed = (_seed * 16807) % 2147483647) / 2147483647;
+
+export function buildRoads(scene) {
+  const roadMat = new THREE.MeshLambertMaterial({ color: 0x555560 });
+  const railMat = new THREE.MeshLambertMaterial({ color: 0x777788 });
+  // 主要幹道(西部走廊/東部走廊/環島)
+  const ROADS = [
+    [[121.5, 25.05], [121.3, 25.0], [120.9, 24.8], [120.7, 24.5], [120.68, 24.14]], // 北缺
+    [[120.68, 24.14], [120.45, 23.8], [120.3, 23.5], [120.2, 23.0]],               // 中西
+    [[120.2, 23.0], [120.3, 22.62], [120.45, 22.67], [120.8, 22.4], [120.85, 21.97]], // 南
+    [[121.5, 25.05], [121.6, 24.8], [121.65, 24.4], [121.6, 24.0], [121.4, 23.5], [121.1, 23.0], [120.8, 22.4]], // 東部
+    [[120.68, 24.14], [121.0, 24.2], [121.3, 24.2], [121.6, 24.0]],               // 中部横断
+  ];
+  for (const pts of ROADS) {
+    for (let i = 0; i < pts.length - 1; i++) {
+      const [a, b] = [pts[i], pts[i + 1]];
+      const ax = wx(a[0]), az = wz(a[1]), bx = wx(b[0]), bz = wz(b[1]);
+      const len = Math.hypot(bx - ax, bz - az);
+      const m = new THREE.Mesh(new THREE.BoxGeometry(4, 0.15, len), roadMat);
+      m.position.set((ax + bx) / 2, heightAt((ax + bx) / 2, (az + bz) / 2) + 0.25, (az + bz) / 2);
+      m.rotation.y = Math.atan2(bx - ax, bz - az);
+      scene.add(m);
+    }
+  }
+  // 鐵道(西部縱貫/東部/南北)
+  const RAILS = [
+    [[121.5, 25.05], [121.3, 24.95], [121.0, 24.7], [120.7, 24.3], [120.68, 24.14], [120.4, 23.7], [120.2, 23.0], [120.3, 22.62]],
+    [[120.3, 22.62], [120.5, 22.3], [120.8, 21.97]],
+    [[121.5, 25.05], [121.8, 24.9], [122.0, 24.3], [121.9, 23.5], [121.6, 24.0], [121.1, 23.0], [120.8, 22.4]],
+  ];
+  for (const pts of RAILS) {
+    for (let i = 0; i < pts.length - 1; i++) {
+      const [a, b] = [pts[i], pts[i + 1]];
+      const ax = wx(a[0]), az = wz(a[1]), bx = wx(b[0]), bz = wz(b[1]);
+      const len = Math.hypot(bx - ax, bz - az);
+      const m = new THREE.Mesh(new THREE.BoxGeometry(2, 0.3, len), railMat);
+      m.position.set((ax + bx) / 2, heightAt((ax + bx) / 2, (az + bz) / 2) + 0.3, (az + bz) / 2);
+      m.rotation.y = Math.atan2(bx - ax, bz - az);
+      scene.add(m);
+    }
+  }
+}
+
+// ---------- 城市(建築群)+ 村莊 + 農田 + 植被 ----------
+export const CITY = [
+  [121.5, 25.05, 'Taipei'], [121.3, 25.0, 'Taoyuan'], [120.68, 24.14, 'Taichung'],
+  [120.45, 23.48, 'Chiayi'], [120.2, 23.0, 'Tainan'], [120.3, 22.62, 'Kaohsiung'],
+  [120.45, 22.67, 'Pingtung'], [121.6, 24.0, 'Hualien'], [121.75, 24.75, 'Yilan'],
+  [121.74, 25.13, 'Keelung'],
+];
+
+export function buildCities(scene) {
+  const mats = [0xc9c9c9, 0xa8b0b8, 0xb8a890, 0x90a0b0].map(c => new THREE.MeshLambertMaterial({ color: c }));
+  for (const [cl, ca] of CITY) {
+    const cx = wx(cl), cz = wz(ca);
+    for (let i = 0; i < 10; i++) {
+      const hx = cx + (rnd() - .5) * 16, hz = cz + (rnd() - .5) * 16;
+      const w = 3 + rnd() * 4, d = 3 + rnd() * 4, h = 4 + rnd() * 9;
+      const b = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mats[(rnd() * mats.length) | 0]);
+      b.position.set(hx, heightAt(hx, hz) + h / 2, hz);
+      scene.add(b);
+    }
+  }
+}
+
+export function buildEcology(scene) {
+  const trunkMat = new THREE.MeshLambertMaterial({ color: 0x8a6b45 });
+  const leafMat = new THREE.MeshLambertMaterial({ color: 0x2f7d3a });
+  const leaf2Mat = new THREE.MeshLambertMaterial({ color: 0x3a8f4a });
+  const rockMat = new THREE.MeshLambertMaterial({ color: 0x8f8f86 });
+  // 樹:散布在地勢較低/中等處(避開高山)
+  for (let i = 0; i < 120; i++) {
+    const lon = 119.6 + rnd() * 2.7, lat = 20.7 + rnd() * 5.1;
+    const m = heightM(lon, lat);
+    if (m < 20 || m > 2200) continue; // 只種在平原/丘陵/淺山
+    const x = wx(lon), z = wz(lat), s = 0.7 + rnd() * 1.0;
+    const t = new THREE.Mesh(new THREE.CylinderGeometry(0.3 * s, 0.3 * s, 2 * s, 6), trunkMat);
+    t.position.set(x, heightAt(x, z) + s, z);
+    const l = new THREE.Mesh(new THREE.ConeGeometry(2.2 * s, 5 * s, 6), rnd() < .5 ? leafMat : leaf2Mat);
+    l.position.set(x, heightAt(x, z) + 2 * s + 2.5 * s, z);
+    scene.add(t, l);
+  }
+  // 石(高山)
+  for (let i = 0; i < 30; i++) {
+    const lon = 119.6 + rnd() * 2.7, lat = 20.7 + rnd() * 5.1;
+    if (heightM(lon, lat) < 1500) continue;
+    const x = wx(lon), z = wz(lat);
+    const r = new THREE.Mesh(new THREE.DodecahedronGeometry(1 + rnd() * 2, 0), rockMat);
+    r.position.set(x, heightAt(x, z) + 0.6, z);
+    r.rotation.set(rnd(), rnd(), rnd()); r.scale.y = 0.6;
+    scene.add(r);
+  }
+  // 農田(西部平原色塊)
+  const farmMats = [0xd8c94a, 0x9fb84f, 0xc4b03a].map(c => new THREE.MeshLambertMaterial({ color: c }));
+  for (let i = 0; i < 20; i++) {
+    const lon = 119.7 + rnd() * 1.2, lat = 22.0 + rnd() * 3.5; // 西部
+    if (heightM(lon, lat) > 300) continue;
+    const x = wx(lon), z = wz(lat);
+    const f = new THREE.Mesh(new THREE.CircleGeometry(5 + rnd() * 6, 20), farmMats[(rnd() * farmMats.length) | 0]);
+    f.rotation.x = -Math.PI / 2;
+    f.position.set(x, heightAt(x, z) + 0.15, z);
+    scene.add(f);
+  }
+  // 村莊(小屋群)
+  const houseMats = [0xe8dcc8, 0xc9b8a0, 0xd0c0a8].map(c => new THREE.MeshLambertMaterial({ color: c }));
+  const roofMat = new THREE.MeshLambertMaterial({ color: 0x8b2f2f });
+  for (let v = 0; v < 8; v++) {
+    const lon = 119.7 + rnd() * 2.5, lat = 21.0 + rnd() * 4.5;
+    if (heightM(lon, lat) > 800) continue;
+    const cx = wx(lon), cz = wz(lat);
+    for (let i = 0; i < 5; i++) {
+      const hx = cx + (rnd() - .5) * 20, hz = cz + (rnd() - .5) * 20;
+      const w = 3 + rnd() * 3, d = 3 + rnd() * 3, h = 2.5 + rnd() * 2;
+      const b = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), houseMats[(rnd() * houseMats.length) | 0]);
+      b.position.set(hx, heightAt(hx, hz) + h / 2, hz);
+      const r = new THREE.Mesh(new THREE.ConeGeometry(Math.max(w, d) * 0.72, 2, 4), roofMat);
+      r.position.set(hx, heightAt(hx, hz) + h + 1, hz);
+      r.rotation.y = Math.PI / 4;
+      scene.add(b, r);
+    }
+  }
+}

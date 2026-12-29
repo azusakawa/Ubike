@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Ubike 全台漫遊</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  #hud { position: fixed; inset: 0; pointer-events: none;
+    font-family: "Microsoft JhengHei", sans-serif; color: #fff; text-shadow: 0 1px 3px rgba(0,0,0,.7); }
+  #loc { position: absolute; top: 14px; left: 50%; transform: translateX(-50%);
+    font-size: 24px; font-weight: bold; letter-spacing: 2px;
+    background: rgba(0,0,0,.4); padding: 6px 22px; border-radius: 20px; }
+  #keys { position: absolute; bottom: 12px; left: 12px; font-size: 12px;
+    background: rgba(0,0,0,.4); padding: 8px 12px; border-radius: 8px; line-height: 1.7; }
+  #speedo { position: absolute; bottom: 12px; right: 12px; font-size: 20px; font-weight: bold;
+    background: rgba(0,0,0,.4); padding: 6px 14px; border-radius: 8px; }
+  #bell { position: absolute; top: 84px; left: 50%; transform: translateX(-50%);
+    font-size: 20px; opacity: 0; transition: opacity .2s; color: #ffd54a; }
+  #minimap { position: absolute; top: 12px; right: 12px; border: 2px solid rgba(255,255,255,.7);
+    border-radius: 10px; }
+  #loading { position: fixed; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; background: #0a1a12; color: #fff;
+    font-family: "Microsoft JhengHei", sans-serif; z-index: 10; transition: opacity .5s; }
+  #loading .bike { font-size: 60px; animation: roll 1.2s linear infinite; }
+  @keyframes roll { to { transform: rotate(360deg); } }
+  #loading .bar { width: 240px; height: 6px; background: #234; border-radius: 3px; margin-top: 18px; overflow: hidden; }
+  #loading .bar i { display: block; height: 100%; width: 0; background: #ffd54a; transition: width .3s; }
+</style>
+</head>
+<body>
+<div id="loading">
+  <div class="bike">🚴</div>
+  <div style="margin-top:12px;letter-spacing:2px">載入真實地形資料…</div>
+  <div class="bar"><i id="lbar"></i></div>
+</div>
+<div id="hud">
+  <div id="loc"></div>
+  <div id="bell">🔔 鈴〜鈴〜</div>
+  <canvas id="minimap" width="200" height="260"></canvas>
+  <div id="keys">
+    W/↑ 催車 &nbsp; S/↓ 煞車 &nbsp; A D/← → 轉向 &nbsp; 滑鼠 自由視角 &nbsp; 滾輪 縮放<br>
+    T 切換視角 &nbsp; N 響鈴 &nbsp; R 重新出發
+  </div>
+  <div id="speedo">0 km/h</div>
+</div>
+
+<script type="importmap">
+{ "imports": { "three": "./vendor/three.module.js" } }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from './vendor/loaders/GLTFLoader.js';
+import * as W from './world.js';
+import { loadBuildings } from './nlsc-buildings.js';
+
+// ---------- 場景 ----------
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x8ec9e8);
+scene.fog = new THREE.Fog(0x8ec9e8, 300, 900);
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.1, 4000);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+document.body.appendChild(renderer.domElement);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x556b2f, 0.9));
+const sun = new THREE.DirectionalLight(0xfff2d0, 1.1);
+sun.position.set(120, 240, 80);
+scene.add(sun);
+
+// ---------- 地標 ----------
+const GEO = {
+  t101: [25.033, 121.565], gugong: [25.100, 121.550],
+  longshan: [25.033, 121.500], yang: [25.160, 121.545],
+  beitou: [25.135, 121.500], ximen: [25.042, 121.508],
+  yehliu: [25.203, 121.549], taroko: [24.155, 121.615],
+  alishan: [23.509, 120.805], sunmoon: [23.866, 120.915],
+  qing: [24.055, 121.160], beigang: [23.570, 120.302],
+  chikan: [22.997, 120.200], sky85: [22.627, 120.302],
+  kenting: [21.948, 120.798], green: [22.660, 121.480],
+};
+const NAME = {
+  t101: '台北101', gugong: '國立故宮博物院', longshan: '龍山寺',
+  yang: '陽明山', beitou: '北投溫泉', ximen: '西門町',
+  yehliu: '野柳', taroko: '太魯閣', alishan: '阿里山',
+  sunmoon: '日月潭', qing: '清境', beigang: '北港朝天宮',
+  chikan: '赤崁樓', sky85: '八五天空之塔', kenting: '垦丁', green: '綠島',
+};
+const S_MODEL = 0.5;
+const landmarkGroups = {};
+const landmarkPos = [];
+function loadLandmarks() {
+  return new Promise(res => {
+    new GLTFLoader().load('models/taiwan.glb', gltf => {
+      for (const node of gltf.scene.children) {
+        const id = node.name.split('_')[0];
+        if (!GEO[id]) continue;
+        if (!landmarkGroups[id]) {
+          const g = new THREE.Group();
+          g.scale.setScalar(S_MODEL);
+          const [lat, lon] = GEO[id];
+          const x = W.wx(lon), z = W.wz(lat);
+          g.position.set(x, W.heightAt(x, z), z);
+          scene.add(g);
+          landmarkGroups[id] = g;
+          landmarkPos.push({ id, x, z });
+        }
+        landmarkGroups[id].add(node);
+      }
+      res();
+    }, undefined, () => res());
+  });
+}
+
+// ---------- 路線 ----------
+const ROUTE = ['t101', 'yang', 'yehliu', 'taroko', 'green', 'kenting',
+  'sky85', 'chikan', 'beigang', 'qing', 'sunmoon', 'alishan',
+  'longshan', 'ximen', 'beitou', 'gugong'];
+const routeMat = new THREE.MeshLambertMaterial({ color: 0x9a9a9a });
+function drawRoutes() {
+  for (let i = 0; i < ROUTE.length; i++) {
+    const a = landmarkPos.find(L => L.id === ROUTE[i]);
+    const b = landmarkPos.find(L => L.id === ROUTE[(i + 1) % ROUTE.length]);
+    if (!a || !b) continue;
+    const dx = b.x - a.x, dz = b.z - a.z, len = Math.hypot(dx, dz);
+    const seg = new THREE.Mesh(new THREE.BoxGeometry(6, 0.2, len), routeMat);
+    seg.position.set((a.x + b.x) / 2, W.heightAt((a.x + b.x) / 2, (a.z + b.z) / 2) + 0.3, (a.z + b.z) / 2);
+    seg.rotation.y = Math.atan2(dx, dz);
+    scene.add(seg);
+  }
+}
+
+// ---------- YouBike ----------
+const bike = new THREE.Group();
+const wMat = new THREE.MeshLambertMaterial({ color: 0x222222 });
+const yMat = new THREE.MeshLambertMaterial({ color: 0xf2a900 });
+function wheel() {
+  const g = new THREE.TorusGeometry(0.42, 0.06, 8, 20);
+  g.rotateY(Math.PI / 2);
+  return new THREE.Mesh(g, wMat);
+}
+const wFront = wheel(), wBack = wheel();
+wFront.position.set(0, 0.42, -0.75); wBack.position.set(0, 0.42, 0.75);
+bike.add(wFront, wBack);
+const frame = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.25, 1.7), yMat); frame.position.y = 0.75; bike.add(frame);
+const seat = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.15, 0.5), wMat); seat.position.set(0, 1.0, 0.45); bike.add(seat);
+const post = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 0.5, 8), wMat); post.position.set(0, 1.0, -0.7); bike.add(post);
+const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.9, 8), new THREE.MeshLambertMaterial({ color: 0x555555 })); bar.position.set(0, 1.25, -0.7); bar.rotation.z = Math.PI / 2; bike.add(bar);
+const basket = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.45, 0.5), new THREE.MeshLambertMaterial({ color: 0x666666, wireframe: true })); basket.position.set(0, 1.15, -0.95); bike.add(basket);
+const lamp = new THREE.PointLight(0xfff0b0, 0.8, 20); lamp.position.set(0, 1.2, -1); bike.add(lamp);
+scene.add(bike);
+
+// ---------- 控制 ----------
+const keys = {};
+let firstPerson = false;
+let heading = 0, speed = 0;
+let px = W.wx(121.565), pz = W.wz(25.033);
+let viewYaw = 0, viewPitch = 0;
+let tpYaw = 0, tpPitch = 0.35, tpDist = 7;
+let locked = false;
+renderer.domElement.addEventListener('click', () => renderer.domElement.requestPointerLock());
+document.addEventListener('pointerlockchange', () => locked = document.pointerLockElement === renderer.domElement);
+addEventListener('mousemove', e => {
+  if (!locked) return;
+  if (firstPerson) {
+    viewYaw -= e.movementX * 0.0025;
+    viewPitch = Math.max(-1.2, Math.min(1.2, viewPitch - e.movementY * 0.0022));
+  } else {
+    tpYaw -= e.movementX * 0.0025;
+    tpPitch = Math.max(0.05, Math.min(1.3, tpPitch + e.movementY * 0.0022));
+  }
+});
+addEventListener('wheel', e => { if (!firstPerson) tpDist = Math.max(3, Math.min(20, tpDist + e.deltaY * 0.01)); });
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'KeyT') firstPerson = !firstPerson;
+  if (e.code === 'KeyN') ringBell();
+  if (e.code === 'KeyR') { px = W.wx(121.565); pz = W.wz(25.033); speed = 0; heading = 0; viewYaw = 0; viewPitch = 0; }
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
+});
+addEventListener('keyup', e => keys[e.code] = false);
+
+// ---------- 鈴聲 ----------
+const actx = new (window.AudioContext || window.webkitAudioContext)();
+function ringBell() {
+  if (actx.state === 'suspended') actx.resume();
+  [0, 0.18].forEach((t, i) => {
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.type = 'sine'; o.frequency.value = i ? 1568 : 2093;
+    g.gain.setValueAtTime(0.25, actx.currentTime + t);
+    g.gain.exponentialRampToValueAtTime(0.001, actx.currentTime + t + 0.5);
+    o.connect(g); g.connect(actx.destination);
+    o.start(actx.currentTime + t); o.stop(actx.currentTime + t + 0.55);
+  });
+  const el = document.getElementById('bell');
+  el.style.opacity = 1;
+  setTimeout(() => el.style.opacity = 0, 900);
+}
+
+// ---------- minimap ----------
+const mm = document.getElementById('minimap').getContext('2d');
+const MW = 200, MH = 260;
+const mmx = x => (x + 30) / 160 * (MW - 20) + 10;
+const mmz = z => (z + 10) / 250 * (MH - 20) + 10;
+function drawMinimap() {
+  mm.clearRect(0, 0, MW, MH);
+  // 海岸/島廓
+  mm.strokeStyle = '#7fd4ff'; mm.lineWidth = 1.5; mm.beginPath();
+  W.COAST.forEach(([lo, la], i) => {
+    const x = mmx(W.wx(lo)), y = mmz(W.wz(la));
+    i === 0 ? mm.moveTo(x, y) : mm.lineTo(x, y);
+  });
+  mm.closePath(); mm.stroke();
+  // 路線
+  mm.strokeStyle = '#ffd54a'; mm.lineWidth = 2; mm.beginPath();
+  ROUTE.forEach((id, i) => {
+    const L = landmarkPos.find(p => p.id === id);
+    if (!L) return;
+    i === 0 ? mm.moveTo(mmx(L.x), mmz(L.z)) : mm.lineTo(mmx(L.x), mmz(L.z));
+  });
+  mm.closePath(); mm.stroke();
+  // 城市
+  mm.fillStyle = '#fff';
+  for (const [cl, ca] of W.CITY) { mm.beginPath(); mm.arc(mmx(W.wx(cl)), mmz(W.wz(ca)), 2, 0, 7); mm.fill(); }
+  // 玩家
+  mm.fillStyle = '#ff4f4f';
+  mm.beginPath(); mm.arc(mmx(px), mmz(pz), 4, 0, 7); mm.fill();
+}
+
+// ---------- 主循環 ----------
+const clock = new THREE.Clock();
+const MAX_SPEED = 22;
+const locEl = document.getElementById('loc');
+const speedEl = document.getElementById('speedo');
+const lbar = document.getElementById('lbar');
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const fwd = (keys.KeyW || keys.ArrowUp) ? 1 : 0;
+  const back = (keys.KeyS || keys.ArrowDown) ? 1 : 0;
+  const steer = ((keys.KeyA || keys.ArrowLeft) ? 1 : 0) - ((keys.KeyD || keys.ArrowRight) ? 1 : 0);
+  speed += (fwd * 9 - back * 7 - speed * 0.6) * dt;
+  speed = Math.max(-6, Math.min(MAX_SPEED, speed));
+  heading += steer * dt * 1.6 * Math.min(1, Math.abs(speed) / 4) * Math.sign(speed || 1);
+  px += Math.sin(heading) * speed * dt;
+  pz += Math.cos(heading) * speed * dt;
+  const py = W.heightAt(px, pz);
+  bike.position.set(px, py, pz);
+  bike.rotation.y = heading + Math.PI;
+  wFront.rotation.x -= speed * dt * 2;
+  wBack.rotation.x -= speed * dt * 2;
+
+  if (firstPerson) {
+    camera.position.set(px, py + 1.6, pz);
+    camera.rotation.order = 'YXZ';
+    camera.rotation.set(viewPitch, viewYaw, 0);
+    bike.visible = true;
+  } else {
+    const ay = heading + tpYaw, ap = tpPitch;
+    const cx = px - Math.sin(ay) * Math.cos(ap) * tpDist;
+    const cz = pz - Math.cos(ay) * Math.cos(ap) * tpDist;
+    camera.position.lerp(new THREE.Vector3(cx, py + 1.2 + Math.sin(ap) * tpDist, cz), 0.12);
+    camera.lookAt(px, py + 1.2, pz);
+  }
+
+  let nearest = null, nd = 70;
+  for (const L of landmarkPos) {
+    const dd = Math.hypot(px - L.x, pz - L.z);
+    if (dd < nd) { nd = dd; nearest = L; }
+  }
+  locEl.textContent = nearest ? `📍 ${NAME[nearest.id]}` : '🚴 鄉間小路';
+  speedEl.textContent = `${Math.abs(speed * 3.6).toFixed(0)} km/h`;
+  drawMinimap();
+  renderer.render(scene, camera);
+}
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ---------- 啟動 ----------
+(async () => {
+  lbar.style.width = '20%';
+  await W.loadDEM();
+  lbar.style.width = '60%';
+  W.buildTerrain(scene);
+  W.buildWater(scene);
+  W.buildRivers(scene);
+  W.buildRoads(scene);
+  W.buildEcology(scene);
+  drawRoutes();
+  lbar.style.width = '75%';
+  await loadBuildings(scene); // NLSC 3D building models (all cities, baked local)
+  lbar.style.width = '90%';
+  await loadLandmarks();
+  lbar.style.width = '100%';
+  const ld = document.getElementById('loading');
+  ld.style.opacity = 0;
+  setTimeout(() => ld.remove(), 600);
+  animate();
+})();
+</script>
+</body>
+</html>
