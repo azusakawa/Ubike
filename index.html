@@ -89,7 +89,7 @@ import * as THREE from 'three';
 import * as W from './world.js';
 import { loadBuildings } from './nlsc-buildings.js';
 import { buildLocal } from './local.js';
-import { buildMapBase, drawMini, createBigMap } from './map.js';
+import { buildMapBase, loadStreetMap, drawMini, createBigMap } from './map.js';
 
 // ---------- 場景 ----------
 const scene = new THREE.Scene();
@@ -439,6 +439,7 @@ let waterMesh = null;
   buildMapBase();
   lbar.style.width = '65%';
   await buildLocal(scene); // 起點周邊 1.2 km 真實 OSM 近景(建築、巷弄、公園、樹木)
+  await loadStreetMap(); // 街道層級向量地圖資料(起點周邊 3.2 km)
   lbar.style.width = '80%';
   await loadBuildings(scene); // NLSC 3D building models (all cities, baked local)
   lbar.style.width = '100%';
