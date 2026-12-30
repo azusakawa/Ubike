@@ -53,6 +53,7 @@
 import * as THREE from 'three';
 import * as W from './world.js';
 import { loadBuildings } from './nlsc-buildings.js';
+import { buildLocal } from './local.js';
 
 // ---------- 場景 ----------
 const scene = new THREE.Scene();
@@ -101,14 +102,33 @@ const WHEEL_R = 0.315;
 const bike = new THREE.Group();
 const wMat = new THREE.MeshLambertMaterial({ color: 0x222222 });
 const yMat = new THREE.MeshLambertMaterial({ color: 0xf2a900 });
+const grayMat = new THREE.MeshLambertMaterial({ color: 0x8a8f96 });
+const steelMat = new THREE.MeshLambertMaterial({ color: 0x6f747a });
+const YUP = new THREE.Vector3(0, 1, 0);
+// 車輪:外胎 + 輪轂 + 8 根輻條(整組一起轉)
 function wheel() {
-  const g = new THREE.TorusGeometry(0.28, 0.035, 8, 24);
-  g.rotateY(Math.PI / 2);
-  return new THREE.Mesh(g, wMat);
+  const g = new THREE.Group();
+  const tire = new THREE.TorusGeometry(0.28, 0.035, 8, 24); tire.rotateY(Math.PI / 2);
+  g.add(new THREE.Mesh(tire, wMat));
+  const hub = new THREE.CylinderGeometry(0.035, 0.035, 0.09, 8); hub.rotateZ(Math.PI / 2);
+  g.add(new THREE.Mesh(hub, grayMat));
+  for (let i = 0; i < 8; i++) {
+    const s = new THREE.Mesh(new THREE.CylinderGeometry(0.004, 0.004, 0.56, 4), grayMat);
+    s.rotation.x = i * Math.PI / 8; g.add(s);
+  }
+  return g;
 }
 const wFront = wheel(), wBack = wheel();
 wFront.position.set(0, WHEEL_R, -0.56); wBack.position.set(0, WHEEL_R, 0.56);
 bike.add(wFront, wBack);
+// 擋泥板(前:前下到後上;後:上方到後下)
+function fender(z, start, len) {
+  const g = new THREE.TorusGeometry(0.345, 0.018, 5, 18, len);
+  g.rotateZ(start); g.rotateY(Math.PI / 2);
+  const m = new THREE.Mesh(g, grayMat); m.position.set(0, WHEEL_R, z); bike.add(m);
+}
+fender(-0.56, -0.25, Math.PI * 0.72);
+fender(0.56, Math.PI * 0.52, Math.PI * 0.52);
 function tube(ax, ay, az, bx, by, bz, r, mat) {
   const a = new THREE.Vector3(ax, ay, az), d = new THREE.Vector3(bx - ax, by - ay, bz - az), L = d.length();
   const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, L, 8), mat);
@@ -129,8 +149,83 @@ tube(0, 0.86, 0.30, 0, 0.97, 0.34, 0.02, wMat);   // 座桿
 const seat = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.06, 0.27), wMat); seat.position.set(0, 0.99, 0.34); bike.add(seat);
 tube(0, 0.92, -0.38, 0, 1.05, -0.34, 0.02, wMat); // 龍頭立管
 const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, 0.56, 8), new THREE.MeshLambertMaterial({ color: 0x555555 })); bar.position.set(0, 1.05, -0.34); bar.rotation.z = Math.PI / 2; bike.add(bar);
-const basket = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.24, 0.30), new THREE.MeshLambertMaterial({ color: 0x666666, wireframe: true })); basket.position.set(0, 0.80, -0.66); bike.add(basket);
+const basket = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.24, 0.30), new THREE.MeshLambertMaterial({ color: 0x4a4d50, wireframe: true })); basket.position.set(0, 0.80, -0.66); bike.add(basket);
 const lamp = new THREE.PointLight(0xfff0b0, 0.8, 12); lamp.position.set(0, 0.9, -0.9); bike.add(lamp);
+// 鏈輪、飛輪、鏈條、曲柄與踏板(隨騎乘轉動)
+const BB_Y = 0.30, BB_Z = 0.12, CRANK_R = 0.17, GEAR = 2.6;
+const chainringGeo = new THREE.TorusGeometry(0.095, 0.012, 5, 20); chainringGeo.rotateY(Math.PI / 2);
+const chainring = new THREE.Mesh(chainringGeo, steelMat); chainring.position.set(0.06, BB_Y, BB_Z); bike.add(chainring);
+const cogGeo = new THREE.TorusGeometry(0.04, 0.01, 5, 14); cogGeo.rotateY(Math.PI / 2);
+const cog = new THREE.Mesh(cogGeo, steelMat); cog.position.set(0.06, WHEEL_R, 0.56); bike.add(cog);
+tube(0.06, BB_Y + 0.095, BB_Z, 0.06, WHEEL_R + 0.04, 0.56, 0.006, steelMat);
+tube(0.06, BB_Y - 0.095, BB_Z, 0.06, WHEEL_R - 0.04, 0.56, 0.006, steelMat);
+// 動態肢體:單位長度圓柱,每幀用 setSeg 對齊兩端點
+function limb(r0, r1, mat) { const m = new THREE.Mesh(new THREE.CylinderGeometry(r0, r1, 1, 8), mat); bike.add(m); return m; }
+function setSeg(m, a, b) {
+  const d = new THREE.Vector3().subVectors(b, a), L = d.length() || 1e-6;
+  m.position.addVectors(a, b).multiplyScalar(0.5);
+  m.quaternion.setFromUnitVectors(YUP, d.multiplyScalar(1 / L));
+  m.scale.y = L;
+}
+const armMat = steelMat;
+const crankArm = [limb(0.014, 0.014, armMat), limb(0.014, 0.014, armMat)];
+const pedalGeo = new THREE.BoxGeometry(0.10, 0.022, 0.075);
+const pedalMat = new THREE.MeshLambertMaterial({ color: 0x2a2c2f });
+const pedals = [new THREE.Mesh(pedalGeo, pedalMat), new THREE.Mesh(pedalGeo, pedalMat)];
+bike.add(pedals[0], pedals[1]);
+// 騎士(第一人稱時隱藏):安全帽、車衣、短褲、四肢;踩踏由曲柄角度做兩段腿 IK
+const rider = new THREE.Group();
+bike.add(rider);
+const skinMat = new THREE.MeshLambertMaterial({ color: 0xd9a27a });
+const shirtMat = new THREE.MeshLambertMaterial({ color: 0x2e6fb3 });
+const pantsMat = new THREE.MeshLambertMaterial({ color: 0x2b3140 });
+const helmetMat = new THREE.MeshLambertMaterial({ color: 0xf4f4f4 });
+const darkMat = new THREE.MeshLambertMaterial({ color: 0x232528 });
+const rHip = new THREE.Vector3(0, 0.98, 0.30), rSh = new THREE.Vector3(0, 1.40, -0.06);
+const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.125, 0.155, 1, 10), shirtMat); rider.add(torso);
+setSeg(torso, rHip, rSh);
+const head = new THREE.Mesh(new THREE.SphereGeometry(0.105, 14, 10), skinMat); head.position.set(0, 1.55, -0.15); rider.add(head);
+const helmet = new THREE.Mesh(new THREE.SphereGeometry(0.122, 14, 8, 0, Math.PI * 2, 0, Math.PI * 0.55), helmetMat);
+helmet.position.set(0, 1.575, -0.15); rider.add(helmet);
+for (const s of [1, -1]) {
+  const sh = new THREE.Vector3(s * 0.18, 1.38, -0.06), el = new THREE.Vector3(s * 0.235, 1.20, -0.21), hand = new THREE.Vector3(s * 0.25, 1.05, -0.34);
+  const ua = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.045, 1, 8), shirtMat); rider.add(ua); setSeg(ua, sh, el);
+  const fa = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.034, 1, 8), skinMat); rider.add(fa); setSeg(fa, el, hand);
+  const glove = new THREE.Mesh(new THREE.SphereGeometry(0.042, 8, 6), darkMat); glove.position.copy(hand); rider.add(glove);
+}
+const LEG = { thigh: 0.42, shin: 0.44 };
+const legs = [1, -1].map(s => {
+  const mk = (r0, r1, mat, parent) => { const m = new THREE.Mesh(new THREE.CylinderGeometry(r0, r1, 1, 8), mat); parent.add(m); return m; };
+  return {
+    s, hip: new THREE.Vector3(s * 0.095, 0.975, 0.30),
+    thigh: mk(0.078, 0.062, pantsMat, rider), shin: mk(0.055, 0.04, skinMat, rider),
+    shoe: (() => { const m = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.065, 0.22), darkMat); rider.add(m); return m; })(),
+  };
+});
+const _v = new THREE.Vector3(), _k = new THREE.Vector3(), _b = new THREE.Vector3(), _p = new THREE.Vector3();
+function poseBike(theta) {
+  chainring.rotation.x = -theta;
+  cog.rotation.x = -theta * GEAR;
+  for (const L of legs) {
+    const ph = theta + (L.s > 0 ? 0 : Math.PI);
+    const py = BB_Y - Math.sin(ph) * CRANK_R, pz = BB_Z - Math.cos(ph) * CRANK_R;
+    const px = L.s * 0.13;
+    const armI = L.s > 0 ? 0 : 1;
+    setSeg(crankArm[armI], _p.set(L.s * 0.085, BB_Y, BB_Z), new THREE.Vector3(L.s * 0.085, py, pz));
+    const ped = pedals[armI]; ped.position.set(px, py, pz); ped.rotation.x = Math.sin(ph) * 0.35;
+    // 腳踝在踏板上方;腿 IK 讓膝蓋朝前彎
+    const ankle = _v.set(L.s * 0.125, py + 0.07, pz + 0.03);
+    const d = Math.min(LEG.thigh + LEG.shin - 0.005, ankle.distanceTo(L.hip));
+    _b.subVectors(ankle, L.hip).normalize(); // 髖→踝方向
+    const x = (d * d + LEG.thigh ** 2 - LEG.shin ** 2) / (2 * d), h = Math.sqrt(Math.max(0, LEG.thigh ** 2 - x * x));
+    _k.set(0, 0.25, -1); _k.addScaledVector(_b, -_k.dot(_b)).normalize(); // 膝蓋前上方
+    const knee = new THREE.Vector3().copy(L.hip).addScaledVector(_b, x).addScaledVector(_k, h);
+    const ank = new THREE.Vector3().copy(L.hip).addScaledVector(_b, d);
+    setSeg(L.thigh, L.hip, knee); setSeg(L.shin, knee, ank);
+    L.shoe.position.set(L.s * 0.125, py + 0.035, pz - 0.035);
+  }
+}
+poseBike(0);
 scene.add(bike);
 
 // ---------- 控制 ----------
@@ -262,7 +357,7 @@ const MAX_SPEED = 6.5; // m/s ≈ 23.4 km/h(真實自行車速率)
 const locEl = document.getElementById('loc');
 const speedEl = document.getElementById('speedo');
 const lbar = document.getElementById('lbar');
-let waterTime = 0, tripM = 0;
+let waterTime = 0, tripM = 0, crankAngle = 0;
 
 function animate() {
   requestAnimationFrame(animate);
@@ -290,6 +385,9 @@ function animate() {
   bike.rotation.y = heading + Math.PI;
   wFront.rotation.x -= speed * dt / WHEEL_R;
   wBack.rotation.x -= speed * dt / WHEEL_R;
+  crankAngle += speed * dt / (WHEEL_R * GEAR);
+  poseBike(crankAngle);
+  rider.visible = !firstPerson;
 
   if (firstPerson) {
     camera.position.set(px, py + 1.6, pz);
@@ -340,7 +438,9 @@ let waterMesh = null;
   W.buildRoads(scene);
   W.buildRails(scene);
   buildMinimapBase();
-  lbar.style.width = '75%';
+  lbar.style.width = '65%';
+  await buildLocal(scene); // 起點周邊 1.2 km 真實 OSM 近景(建築、巷弄、公園、樹木)
+  lbar.style.width = '80%';
   await loadBuildings(scene); // NLSC 3D building models (all cities, baked local)
   lbar.style.width = '100%';
   const ld = document.getElementById('loading');

@@ -13,7 +13,8 @@
 - **安全起點**：大安森林公園（海拔 8.6–14.8 m、坡度約 ≤2.3%、非湖面、離河 2.1 km、最近建築 272 m），按 R 可重新出發
 - **第三人稱相機**：具地形避讓，視線被山脊擋住時自動拉近
 - **環島路線**：預設 16 站環島路線，也可自由漫遊
-- **YouBike 系統**：依真實尺寸建模（全長約 1.75 m、軸距 1.12 m、24 吋輪徑、把手高 1.05 m），最高時速 23.4 km/h
+- **起點周邊真實近景**：大安森林公園半徑 1.2 km 的 OSM 細節（5,087 棟建築輪廓+高度、2,365 條次要道路／巷弄／步道、188 個公園綠地水池、1,360 棵樹），NLSC 建築於此半徑內由 OSM 取代避免重疊；路面有中央虛線，建築立面以程序化窗格著色
+- **YouBike 系統**：依真實尺寸建模（全長約 1.75 m、軸距 1.12 m、24 吋輪徑、把手高 1.05 m），含輻條、擋泥板、鏈輪/鏈條/曲柄/踏板與騎乘者，踏板與雙腿隨車速踩踏；最高時速 23.4 km/h
 
 ## 🎯 操作方式
 
@@ -56,11 +57,14 @@ ubike-taiwan/
 ├── index.html          # 遊戲主頁面（三人稱視角、UI、控制）
 ├── world.js            # 世界模組（DEM 地形、OSM 河川/湖泊/公路/鐵路）
 ├── nlsc-buildings.js   # NLSC 建築載入器
+├── local.js            # 起點周邊 OSM 近景（建築、巷弄、公園、樹木）
+├── facade.js           # 建築立面程序化窗格材質
 ├── server.js           # 本地靜態伺服器（port 8765）
 ├── start.bat           # Windows 啟動腳本
 ├── buildings/          # 22 個城市幾何檔（city_0.bin ~ city_21.bin）
 ├── mapdata/
-│   └── osm.json        # OSM 向量資料（河川、湖泊、公路、鐵路；由 tools/bake-osm.js 產生）
+│   ├── osm.json        # OSM 向量資料（河川、湖泊、公路、鐵路；由 tools/bake-osm.js 產生）
+│   └── local.json      # 起點 1.2 km OSM 近景（由 tools/bake-local.js 產生）
 ├── terrain/            # 地形資料
 │   ├── heightmap.bin   # 1152×2176 Float32LE 海拔圖
 │   └── t8_*.png        # z8 terrarium 瓦片（降採樣來源）
@@ -73,6 +77,7 @@ ubike-taiwan/
     ├── bake-buildings.js        # NLSC 幾何烘焙器
     ├── bake-building-colors.js  # NLSC 建築顏色烘焙器（逐節點 atlas 取樣）
     ├── bake-osm.js              # OSM Overpass 下載、簡化與烘焙器
+    ├── bake-local.js            # 起點周邊 OSM 近景烘焙器（--cache 可重複使用下載結果）
     ├── verify-mapdata.js        # mapdata/osm.json 驗證腳本
     ├── verify-baked.js          # NLSC 幾何驗證腳本
     └── probe-*.js               # NLSC 服務探測腳本
@@ -121,7 +126,9 @@ V_SCALE = 1                  // 垂直 1:1，不做地形誇張
 
 ### 場景外觀
 - 早期版的 16 組自製地標模型（誇張比例的假山、假湖、宮牆等）已移除，不再下載 `taiwan.glb`
-- 3D 外觀來源：DEM 地形、OSM 河川/湖泊/公路/鐵路、NLSC 真實建築；景點座標只用於 HUD 與小地圖路線
+- 3D 外觀來源：DEM 地形、OSM 河川/湖泊/公路/鐵路、NLSC 真實建築、起點周邊 OSM 近景；景點座標只用於 HUD 與小地圖路線
+- **起點近景**（`local.js`）：`mapdata/local.json` 以 (121.5355, 25.0315) 為心半徑 1200 m 抓取 OSM；建築依 `height`/`building:levels` 給高、道路依 `width`/`lanes` 或級別預設寬度、公園綠地與水池貼合地形（三角細分至約 28 m）、樹木為 OSM `natural=tree` 節點加上公園內依邊界散布（避開步道、水池與起點 18 m）；半徑 1120 m 內的 NLSC 三角面於載入時剔除
+- **立面窗格**（`facade.js`）：以 `onBeforeCompile` 在 MeshLambertMaterial 上依世界座標與法線畫出 2.7 m × 3.2 m 窗格與屋頂色差，不用額外貼圖
 
 ## 🛠️ 技術細節
 

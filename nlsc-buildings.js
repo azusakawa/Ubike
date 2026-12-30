@@ -2,8 +2,12 @@
 // Binary format per city: [vcount u32][reserved u32][positions f32×3][uvs f32×2][colors u8×4 (RGB + alpha 255)]
 // Colors are pre-baked by tools/bake-building-colors.js (atlas texel × geometry color per vertex)
 import * as THREE from 'three';
+import { facadeMaterial } from './facade.js';
+import { LOCAL_CENTER, LOCAL_CLIP_RADIUS } from './local.js';
+import { wx, wz } from './world.js';
 
 const NUM_LAYERS = 22; // layers 0-21 are the main city layers
+const CLIP_X = wx(LOCAL_CENTER.lon), CLIP_Z = wz(LOCAL_CENTER.lat);
 
 // read one baked city binary, return {positions: Float32Array, uvs: Float32Array, colors: Uint8Array}
 async function readCityBinary(layerId) {
@@ -30,7 +34,30 @@ async function readCityBinary(layerId) {
   }
   const uvs = new Float32Array(buf, 8 + vcount * 12, vcount * 2);
   const colors = new Uint8Array(buf, 8 + vcount * 20, vcount * 4);
-  return { positions, uvs, colors, vcount };
+
+  // 起點近景半徑內改由 mapdata/local.json 的 OSM 建築呈現:移除範圍內的 NLSC 三角面,避免重複疊圖
+  const tris = Math.floor(vcount / 3);
+  let dropped = 0;
+  const keep = new Uint8Array(tris);
+  for (let t = 0; t < tris; t++) {
+    const b = t * 9;
+    const cx = (positions[b] + positions[b + 3] + positions[b + 6]) / 3;
+    const cz = (positions[b + 2] + positions[b + 5] + positions[b + 8]) / 3;
+    if (Math.hypot(cx - CLIP_X, cz - CLIP_Z) < LOCAL_CLIP_RADIUS) { dropped++; continue; }
+    keep[t] = 1;
+  }
+  if (!dropped) return { positions, uvs, colors, vcount };
+  const nv = vcount - dropped * 3;
+  const p2 = new Float32Array(nv * 3), c2 = new Uint8Array(nv * 4);
+  let dp = 0;
+  for (let t = 0; t < tris; t++) {
+    if (!keep[t]) continue;
+    const v = t * 3;
+    p2.set(positions.subarray(v * 3, v * 3 + 9), dp * 3);
+    c2.set(colors.subarray(v * 4, v * 4 + 12), dp * 4);
+    dp += 3;
+  }
+  return { positions: p2, uvs, colors: c2, vcount: nv };
 }
 
 // build a Three.js mesh from a baked city binary
@@ -39,10 +66,7 @@ function buildCityMesh(city) {
   geo.setAttribute('position', new THREE.BufferAttribute(city.positions, 3));
   geo.setAttribute('color', new THREE.BufferAttribute(city.colors, 4, true)); // normalized u8
   geo.computeVertexNormals();
-  const mat = new THREE.MeshLambertMaterial({
-    vertexColors: true,
-    side: THREE.DoubleSide
-  });
+  const mat = facadeMaterial({ vertexColors: true, side: THREE.DoubleSide, key: 'nlsc' });
   const mesh = new THREE.Mesh(geo, mat);
   mesh.name = 'nlsc_buildings';
   return mesh;
