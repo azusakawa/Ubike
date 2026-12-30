@@ -64,6 +64,180 @@ function distToSeg(px, pz, ax, az, bx, bz) {
   return Math.hypot(px - (ax + t * dx), pz - (az + t * dz));
 }
 
+// ---------- 物理:地表高度、碰撞、相機遮擋(模組狀態,由 buildLocal 建立) ----------
+const CELL = 32; // 空間網格邊長(公尺)
+const cellKey = (ix, iz) => ix * 65536 + iz;
+const cellOf = (x, z) => cellKey(Math.floor(x / CELL), Math.floor(z / CELL));
+let P = null; // { surf, obs, polys, circles, crowns, crownCells }
+const nlsc = { cells: new Map(), tris: [] }; // 1.12 km 外的 NLSC 建築屋頂三角面 [ax,az,bx,bz,cx,cz,topY]
+
+function flatRing(ring) {
+  const out = new Float64Array(ring.length * 2);
+  for (let i = 0; i < ring.length; i++) { out[i * 2] = ring[i].x; out[i * 2 + 1] = ring[i].y; }
+  return out;
+}
+function pointInFlat(x, z, r) {
+  let inside = false;
+  for (let i = 0, j = r.length - 2; i < r.length; j = i, i += 2) {
+    const xi = r[i], zi = r[i + 1], xj = r[j], zj = r[j + 1];
+    if ((zi > z) !== (zj > z) && x < (xj - xi) * (z - zi) / (zj - zi) + xi) inside = !inside;
+  }
+  return inside;
+}
+function addToGrid(map, x0, z0, x1, z1, val) {
+  const ix0 = Math.floor(x0 / CELL), ix1 = Math.floor(x1 / CELL), iz0 = Math.floor(z0 / CELL), iz1 = Math.floor(z1 / CELL);
+  for (let ix = ix0; ix <= ix1; ix++) for (let iz = iz0; iz <= iz1; iz++) {
+    const k = cellKey(ix, iz); let a = map.get(k);
+    if (!a) map.set(k, a = []);
+    a.push(val);
+  }
+}
+function addSurfSeg(pts, half, lift) {
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i], b = pts[i + 1];
+    addToGrid(P.surf, Math.min(a[0], b[0]) - half, Math.min(a[1], b[1]) - half, Math.max(a[0], b[0]) + half, Math.max(a[1], b[1]) + half,
+      [a[0], a[1], b[0], b[1], half, lift]);
+  }
+}
+function addSurfGreen(ring) {
+  let x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9;
+  const r = flatRing(ring);
+  for (let i = 0; i < r.length; i += 2) { x0 = Math.min(x0, r[i]); x1 = Math.max(x1, r[i]); z0 = Math.min(z0, r[i + 1]); z1 = Math.max(z1, r[i + 1]); }
+  addToGrid(P.surf, x0, z0, x1, z1, { ring: r, lift: 0.12 });
+}
+function addPoly(ring, water, top) {
+  let x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9;
+  for (const p of ring) { x0 = Math.min(x0, p.x); x1 = Math.max(x1, p.x); z0 = Math.min(z0, p.y); z1 = Math.max(z1, p.y); }
+  const id = P.polys.length;
+  P.polys.push({ ring: flatRing(ring), x0, x1, z0, z1, water: !!water, top: top || 0 });
+  addToGrid(P.obs, x0 - 0.5, z0 - 0.5, x1 + 0.5, z1 + 0.5, id);
+}
+function addCircle(x, z, r, kind, y0, h) {
+  const id = P.circles.length;
+  P.circles.push({ x, z, r, kind, y0: y0 || 0, h: h || 0 });
+  addToGrid(P.obs, x - r - 0.4, z - r - 0.4, x + r + 0.4, z + r + 0.4, -id - 1);
+}
+function addCrown(x, z, cy, rx, ry) {
+  const id = P.crowns.length;
+  P.crowns.push({ x, z, cy, rx, ry });
+  addToGrid(P.crownCells, x - rx, z - rx, x + rx, z + rx, id);
+}
+
+// 實際地表頂面:地形 + 路面(+0.35)/步道(+0.24)/綠地(+0.12),與 local.js 幾何一致
+export function groundAt(x, z) {
+  const base = W.heightAt(x, z);
+  if (!P) return base;
+  const list = P.surf.get(cellOf(x, z));
+  if (!list) return base;
+  let lift = 0;
+  for (const e of list) {
+    if (Array.isArray(e)) {
+      if (e[5] > lift && distToSeg(x, z, e[0], e[1], e[2], e[3]) < e[4]) lift = e[5];
+    } else if (e.lift > lift && pointInFlat(x, z, e.ring)) lift = e.lift;
+  }
+  return base + lift;
+}
+
+function nlscTopAt(x, z) {
+  const list = nlsc.cells.get(cellOf(x, z));
+  if (!list) return 0;
+  for (const id of list) {
+    const o = id * 7, ax = nlsc.tris[o], az = nlsc.tris[o + 1], bx = nlsc.tris[o + 2], bz = nlsc.tris[o + 3], cx = nlsc.tris[o + 4], cz = nlsc.tris[o + 5];
+    const s1 = (bx - ax) * (z - az) - (bz - az) * (x - ax);
+    const s2 = (cx - bx) * (z - bz) - (cz - bz) * (x - bx);
+    const s3 = (ax - cx) * (z - cz) - (az - cz) * (x - cx);
+    if (!((s1 < 0 || s2 < 0 || s3 < 0) && (s1 > 0 || s2 > 0 || s3 > 0))) return nlsc.tris[o + 6];
+  }
+  return 0;
+}
+
+// NLSC 建築(1.12 km 外)只收屋頂三角面:牆面在 XZ 投影成線段,不會擋到路
+export function registerNlscRoofs(pos) {
+  for (let i = 0; i + 8 < pos.length; i += 9) {
+    const ax = pos[i], ay = pos[i + 1], az = pos[i + 2];
+    const bx = pos[i + 3], by = pos[i + 4], bz = pos[i + 5];
+    const cx = pos[i + 6], cy = pos[i + 7], cz = pos[i + 8];
+    const e1x = bx - ax, e1y = by - ay, e1z = bz - az, e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+    const nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x;
+    const L = Math.hypot(nx, ny, nz);
+    if (Math.abs(ny) / (L || 1) < 0.6) continue; // 斜屋頂/牆面略過
+    const areaXZ = Math.abs((bx - ax) * (cz - az) - (cx - ax) * (bz - az)) / 2;
+    if (areaXZ < 2) continue;
+    const id = nlsc.tris.length / 7;
+    nlsc.tris.push(ax, az, bx, bz, cx, cz, Math.max(ay, by, cy));
+    addToGrid(nlsc.cells, Math.min(ax, bx, cx), Math.min(az, bz, cz), Math.max(ax, bx, cx), Math.max(az, bz, cz), id);
+  }
+}
+
+// 移動解析:海面阻擋 → NLSC 屋頂(軸分離滑動)→ 本地建築/水池/樹幹/街道家具(推出,沿牆滑行)
+export function resolveMove(ox, oz, nx, nz, r) {
+  let x = nx, z = nz;
+  if (W.heightAt(x, z) < 0.05) { x = ox; z = oz; }
+  // shortcut: NLSC 建築用軸分離滑動(非逐邊推出),全島 1.12 km 外稀疏市區夠用;要更貼牆再改逐邊
+  if (nlscTopAt(x, z) > 0.5) {
+    if (!(nlscTopAt(x, oz) > 0.5)) z = oz; else if (!(nlscTopAt(ox, z) > 0.5)) x = ox; else { x = ox; z = oz; }
+  }
+  if (!P) return [x, z];
+  for (let it = 0; it < 3; it++) {
+    let moved = false;
+    const list = P.obs.get(cellOf(x, z));
+    if (!list) break;
+    for (const id of list) {
+      if (id >= 0) {
+        const o = P.polys[id];
+        if (x < o.x0 - r || x > o.x1 + r || z < o.z0 - r || z > o.z1 + r) continue;
+        const ring = o.ring;
+        let best = Infinity, qx = 0, qz = 0;
+        for (let i = 0, j = ring.length - 2; i < ring.length; j = i, i += 2) {
+          const ax = ring[j], az = ring[j + 1], dx = ring[i] - ax, dz = ring[i + 1] - az, L2 = dx * dx + dz * dz;
+          const t = L2 ? Math.max(0, Math.min(1, ((x - ax) * dx + (z - az) * dz) / L2)) : 0;
+          const ex = ax + t * dx, ez = az + t * dz, d = Math.hypot(x - ex, z - ez);
+          if (d < best) { best = d; qx = ex; qz = ez; }
+        }
+        const inside = pointInFlat(x, z, ring);
+        if (!inside && best >= r) continue;
+        let dx = qx - x, dz = qz - z; const d = Math.hypot(dx, dz) || 1e-6;
+        if (inside) { x = qx + dx / d * r; z = qz + dz / d * r; }
+        else { x = qx - dx / d * r; z = qz - dz / d * r; }
+        moved = true;
+      } else {
+        const c = P.circles[-id - 1], rr = r + c.r;
+        const dx = x - c.x, dz = z - c.z, d2 = dx * dx + dz * dz;
+        if (d2 < rr * rr) {
+          const d = Math.sqrt(d2);
+          if (d < 1e-6) { x = c.x + rr; z = c.z; } else { x = c.x + dx / d * rr; z = c.z + dz / d * rr; }
+          moved = true;
+        }
+      }
+    }
+    if (!moved) break;
+  }
+  return [x, z];
+}
+
+// 第三人稱相機遮擋:建築(屋頂以下)、樹幹、樹冠、NLSC 建築
+export function cameraBlocked(x, z, y) {
+  const ck = cellOf(x, z);
+  const list = P && P.obs.get(ck);
+  if (list) for (const id of list) {
+    if (id >= 0) {
+      const o = P.polys[id];
+      if (o.water || y > o.top || x < o.x0 - 0.2 || x > o.x1 + 0.2 || z < o.z0 - 0.2 || z > o.z1 + 0.2) continue;
+      if (pointInFlat(x, z, o.ring)) return true;
+    } else {
+      const c = P.circles[-id - 1];
+      if (c.kind !== 0 || y > c.y0 + c.h) continue;
+      if (Math.hypot(x - c.x, z - c.z) < c.r + 0.15) return true;
+    }
+  }
+  const cl = P && P.crownCells.get(ck);
+  if (cl) for (const i of cl) {
+    const c = P.crowns[i], dx = (x - c.x) / c.rx, dz = (z - c.z) / c.rx, dy = (y - c.cy) / c.ry;
+    if (dx * dx + dz * dz + dy * dy < 1) return true;
+  }
+  return y < nlscTopAt(x, z);
+}
+
 // ---------- 帶狀路面 ----------
 function addRibbon(B, pts, width, topC, sideC, off, thick) {
   const n = pts.length; if (n < 2) return;
@@ -145,6 +319,7 @@ function addBuilding(B, entry) {
   cx /= ring.length; cz /= ring.length;
   const top = Math.max(W.heightAt(cx, cz) + h, maxH + 2.5);
   const base = minH - 0.6;
+  addPoly(ring, false, top); // 碰撞/相機遮擋用足跡
   const col = lin(BLD_COLORS[Math.floor(hash(cx * 0.013 + cz * 0.017) * BLD_COLORS.length) % BLD_COLORS.length]);
   for (let i = 0; i < ring.length; i++) {
     const a = ring[i], b = ring[(i + 1) % ring.length];
@@ -172,6 +347,7 @@ export async function buildLocal(scene) {
   }
   const group = new THREE.Group(); group.name = 'local_osm';
   const RC = data.roadClasses, AK = data.areaKinds;
+  P = { surf: new Map(), obs: new Map(), polys: [], circles: [], crowns: [], crownCells: new Map() };
 
   // ----- 道路 -----
   const paved = makeBuilder(), paths = makeBuilder(), marks = makeBuilder();
@@ -188,10 +364,12 @@ export async function buildLocal(scene) {
       const top = code === 11 ? lin([0.42, 0.37, 0.30]) : lin([g, g + 0.005, g + 0.02]);
       const side = [top[0] * 0.62, top[1] * 0.62, top[2] * 0.64];
       addRibbon(paved, pts, width, top, side, 0.35, 0.28);
+      addSurfSeg(pts, width / 2, 0.35);
       if (code <= 3 && width >= 7) addCenterDashes(marks, pts, lin([0.88, 0.80, 0.46]));
     } else {
       const top = code === 8 ? lin([0.62, 0.38, 0.29]) : code === 10 ? lin([0.68, 0.68, 0.66]) : lin([0.74, 0.68, 0.55]);
       addRibbon(paths, pts, width, top, [top[0] * 0.65, top[1] * 0.65, top[2] * 0.62], 0.24, 0.16);
+      addSurfSeg(pts, width / 2, 0.24);
     }
   }
   const roadMat = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide });
@@ -212,8 +390,10 @@ export async function buildLocal(scene) {
       for (const p of ring) waterB.pos.push(p.x, lvl + 0.45, p.y);
       for (const f of faces) waterB.idx.push(base + f[0], base + f[1], base + f[2]);
       waterRings.push(ring);
+      addPoly(ring, true, 0); // 水池不可騎入
     } else {
       addArea(green, ring, lin(AREA_COLORS[kind] || AREA_COLORS.grass), 0.12);
+      addSurfGreen(ring);
       if (kind === 'park' || kind === 'garden') parkRings.push(ring);
     }
   }
@@ -268,7 +448,10 @@ export async function buildLocal(scene) {
     const rx = s * (2.0 + hash(seed * 3.7) * 1.0), ry = s * (2.0 + hash(seed * 5.1) * 1.0);
     const pal = [[0.22, 0.46, 0.18], [0.28, 0.52, 0.22], [0.18, 0.42, 0.17], [0.32, 0.54, 0.24], [0.24, 0.48, 0.20]];
     const c = pal[Math.floor(hash(seed * 11.7) * pal.length) % pal.length];
-    trees.push({ x, z, y: W.heightAt(x, z), s, rx, ry, rot, tilt: (hash(seed * 13.3) - 0.5) * 0.25, color: new THREE.Color(s2l(c[0]), s2l(c[1]), s2l(c[2])) });
+    const y = groundAt(x, z);
+    trees.push({ x, z, y, s, rx, ry, rot, tilt: (hash(seed * 13.3) - 0.5) * 0.25, color: new THREE.Color(s2l(c[0]), s2l(c[1]), s2l(c[2])) });
+    addCircle(x, z, 0.24 * s + 0.06, 0, y, 4.4 * s); // 樹幹碰撞/遮擋
+    addCrown(x, z, y + 4.4 * s + ry * 0.55, rx, ry);  // 樹冠遮擋相機
   };
   // OSM 實際樹木節點
   let seed = 1;
@@ -324,8 +507,98 @@ export async function buildLocal(scene) {
     group.add(trunks, crowns);
   }
 
+  // ----- 街道家具:OSM 真實節點(長椅/路燈/垃圾桶/飲水台/YouBike 站/噴水池),同時加入碰撞圓 -----
+  const pois = data.pois || {};
+  const UNIT = new THREE.BoxGeometry(1, 1, 1), CYL = new THREE.CylinderGeometry(0.5, 0.5, 1, 10);
+  const mWood = new THREE.MeshLambertMaterial({ color: 0x8a5a33 });
+  const mIron = new THREE.MeshLambertMaterial({ color: 0x3a3f44 });
+  const mPole = new THREE.MeshLambertMaterial({ color: 0x50565c });
+  const mLamp = new THREE.MeshLambertMaterial({ color: 0xfff0c0, emissive: 0x665522 });
+  const mGreen = new THREE.MeshLambertMaterial({ color: 0x2f5d3a });
+  const mStone = new THREE.MeshLambertMaterial({ color: 0x9a958c });
+  const mYellow = new THREE.MeshLambertMaterial({ color: 0xf2a900 });
+  const mPoiWater = new THREE.MeshPhongMaterial({ color: 0x3a86bd, shininess: 80, specular: 0x557799 });
+  const boxParts = new Map(), cylParts = new Map();
+  const addBox = (mat, x, y, z, sx, sy, sz, rot) => { let a = boxParts.get(mat); if (!a) boxParts.set(mat, a = []); a.push(x, y, z, sx, sy, sz, rot); };
+  const addCyl = (mat, x, y, z, d, h) => { let a = cylParts.get(mat); if (!a) cylParts.set(mat, a = []); a.push(x, y, z, d, h); };
+  // 最近的步道/道路:回傳面向它的角度(local +z 朝向路面),沒有就回傳 null
+  const nearPath = (x, z) => {
+    let bd = 8, bx = 0, bz = 0;
+    const cx = Math.floor(x / CELL), cz = Math.floor(z / CELL);
+    for (let ix = cx - 1; ix <= cx + 1; ix++) for (let iz = cz - 1; iz <= cz + 1; iz++) {
+      const list = P.surf.get(cellKey(ix, iz));
+      if (!list) continue;
+      for (const e of list) {
+        if (!Array.isArray(e)) continue;
+        const dx = e[2] - e[0], dz = e[3] - e[1], L2 = dx * dx + dz * dz;
+        const t = L2 ? Math.max(0, Math.min(1, ((x - e[0]) * dx + (z - e[1]) * dz) / L2)) : 0;
+        const qx = e[0] + t * dx, qz = e[1] + t * dz, d = Math.hypot(x - qx, z - qz);
+        if (d > 0.1 && d < bd) { bd = d; bx = qx; bz = qz; }
+      }
+    }
+    return bd < 8 ? Math.atan2(bx - x, bz - z) : null;
+  };
+  const loc = (x, z, th, lx, lz) => [x + lx * Math.cos(th) + lz * Math.sin(th), z - lx * Math.sin(th) + lz * Math.cos(th)];
+  const forPts = (arr, fn) => { for (let i = 0; i + 1 < (arr || []).length; i += 2) fn(W.wx(arr[i]), W.wz(arr[i + 1]), i / 2); };
+
+  forPts(pois.bench, (x, z, k) => {
+    const y = groundAt(x, z), th = nearPath(x, z) ?? hash(k * 1.7 + x * 0.01) * 6.283;
+    addBox(mWood, x, y + 0.45, z, 1.6, 0.06, 0.42, th);
+    const [bx, bz] = loc(x, z, th, 0, -0.22);
+    addBox(mWood, bx, y + 0.74, bz, 1.6, 0.34, 0.06, th);
+    for (const s of [-0.68, 0.68]) { const [lx, lz] = loc(x, z, th, s, 0); addBox(mIron, lx, y + 0.22, lz, 0.07, 0.44, 0.4, th); }
+    addCircle(x, z, 0.55, 2, y, 0.9);
+  });
+  forPts(pois.lamp, (x, z, k) => {
+    const y = groundAt(x, z), th = nearPath(x, z) ?? hash(k * 2.3 + x * 0.013) * 6.283;
+    addCyl(mPole, x, y + 2.6, z, 0.12, 5.2);
+    const [ax, az] = loc(x, z, th, 0, 0.45); addBox(mPole, ax, y + 5.17, az, 0.06, 0.06, 0.9, th);
+    const [hx, hz] = loc(x, z, th, 0, 0.9); addBox(mLamp, hx, y + 5.1, hz, 0.2, 0.09, 0.42, th);
+    addCircle(x, z, 0.17, 1, y, 5.2);
+  });
+  forPts(pois.bin, (x, z) => {
+    const y = groundAt(x, z);
+    addCyl(mGreen, x, y + 0.48, z, 0.42, 0.96); addCyl(mIron, x, y + 0.99, z, 0.48, 0.07);
+    addCircle(x, z, 0.3, 3, y, 1.0);
+  });
+  forPts(pois.water, (x, z) => {
+    const y = groundAt(x, z);
+    addCyl(mStone, x, y + 0.42, z, 0.28, 0.84); addBox(mStone, x, y + 0.82, z, 0.55, 0.1, 0.42, 0);
+    addBox(mPoiWater, x, y + 0.87, z, 0.3, 0.02, 0.22, 0);
+    addCircle(x, z, 0.32, 5, y, 0.9);
+  });
+  forPts(pois.fountain, (x, z) => {
+    const y = groundAt(x, z);
+    addCyl(mStone, x, y + 0.28, z, 3.4, 0.56); addCyl(mPoiWater, x, y + 0.52, z, 3.0, 0.06);
+    addCyl(mStone, x, y + 0.9, z, 0.5, 1.2);
+    addCircle(x, z, 1.75, 6, y, 1.2);
+  });
+  const rent = pois.rent || [];
+  for (let i = 0; i + 2 < rent.length; i += 3) {
+    const x = W.wx(rent[i]), z = W.wz(rent[i + 1]), y = groundAt(x, z);
+    const th = nearPath(x, z) ?? ((i / 3) * 2.39996);
+    addBox(mIron, x, y + 0.035, z, 5.0, 0.07, 1.5, th);
+    for (let k = -2; k <= 2; k++) {
+      const [px, pz] = loc(x, z, th, k * 0.95, 0.55); addCyl(mPole, px, y + 0.42, pz, 0.07, 0.78);
+      const [bx, bz] = loc(x, z, th, k * 0.95, -0.12); addBox(mYellow, bx, y + 0.62, bz, 0.13, 0.44, 1.25, th);
+      const [hx, hz] = loc(x, z, th, k * 0.95, 0.5); addBox(mYellow, hx, y + 0.97, hz, 0.5, 0.06, 0.08, th);
+    }
+    for (const k of [-1.7, 0, 1.7]) { const [cx, cz] = loc(x, z, th, k, 0); addCircle(cx, cz, 1.05, 4, y, 0.95); }
+  }
+  const addInstanced = (map, geo, stride, set) => {
+    for (const [mat, arr] of map) {
+      const n = arr.length / stride, m = new THREE.InstancedMesh(geo, mat, n), d = new THREE.Object3D();
+      for (let i = 0; i < n; i++) { const o = i * stride; d.position.set(arr[o], arr[o + 1], arr[o + 2]); set(d, arr, o); d.updateMatrix(); m.setMatrixAt(i, d.matrix); }
+      m.instanceMatrix.needsUpdate = true; group.add(m);
+    }
+  };
+  addInstanced(boxParts, UNIT, 7, (d, a, o) => { d.rotation.set(0, a[o + 6], 0); d.scale.set(a[o + 3], a[o + 4], a[o + 5]); });
+  addInstanced(cylParts, CYL, 5, (d, a, o) => { d.rotation.set(0, 0, 0); d.scale.set(a[o + 3], a[o + 4], a[o + 3]); });
+
   scene.add(group);
+  const nPoi = k => (k === 'rent' ? rent.length / 3 : (pois[k] || []).length / 2);
   console.log('local OSM detail: ' + data.buildings.length + ' buildings, ' + data.roads.length + ' roads/paths, ' +
-    data.areas.length + ' areas, ' + trees.length + ' trees (' + osmTrees + ' mapped)');
+    data.areas.length + ' areas, ' + trees.length + ' trees (' + osmTrees + ' mapped) · street furniture: ' +
+    ['bench', 'lamp', 'bin', 'water', 'rent', 'fountain'].map(k => k + ' ' + nPoi(k)).join(', '));
   return group;
 }

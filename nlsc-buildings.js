@@ -3,7 +3,7 @@
 // Colors are pre-baked by tools/bake-building-colors.js (atlas texel × geometry color per vertex)
 import * as THREE from 'three';
 import { facadeMaterial } from './facade.js';
-import { LOCAL_CENTER, LOCAL_CLIP_RADIUS } from './local.js';
+import { LOCAL_CENTER, LOCAL_CLIP_RADIUS, registerNlscRoofs } from './local.js';
 import { wx, wz } from './world.js';
 
 const NUM_LAYERS = 22; // layers 0-21 are the main city layers
@@ -83,6 +83,7 @@ export async function loadBuildings(scene) {
   const cities = await Promise.all(tasks);
   for (const city of cities) {
     if (city) {
+      registerNlscRoofs(city.positions); // 屋頂三角面當碰撞/相機遮擋體
       group.add(buildCityMesh(city));
       totalVerts += city.vcount;
     }

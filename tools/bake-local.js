@@ -12,6 +12,7 @@ const QUERIES = {
   roads: `[out:json][timeout:90];way["highway"~"secondary|tertiary|residential|unclassified|service|living_street|pedestrian|footway|cycleway|path|steps|track"](${AROUND});out geom;`,
   areas: `[out:json][timeout:90];(way["leisure"~"park|garden|grass|playground|pitch"](${AROUND});relation["leisure"~"park|garden"](${AROUND});way["natural"="water"](${AROUND});relation["natural"="water"](${AROUND}););out geom;`,
   trees: `[out:json][timeout:60];node["natural"="tree"](${AROUND});out;`,
+  pois: `[out:json][timeout:60];(node["amenity"~"bench|waste_basket|drinking_water|bicycle_rental|fountain"](${AROUND});node["highway"="street_lamp"](${AROUND}););out;`,
 };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const round6 = n => Math.round(n * 1e6) / 1e6;
@@ -154,6 +155,7 @@ async function loadRaw(name, cacheDir) {
   const rawRoads = await loadRaw('roads', cacheDir);
   const rawAreas = await loadRaw('areas', cacheDir);
   const rawTrees = await loadRaw('trees', cacheDir);
+  const rawPois = await loadRaw('pois', cacheDir);
 
   // ----- buildings: [height_m, lon,lat, ...] (outer ring, simplified ~0.9 m) -----
   const buildings = [];
@@ -202,14 +204,27 @@ async function loadRaw(name, cacheDir) {
   const trees = [];
   for (const e of rawTrees.elements) if (e.type === 'node') trees.push(round6(e.lon), round6(e.lat));
 
+  // ----- street furniture: real OSM nodes (bench/lamp/bin/water/fountain flat [lon,lat,...]; rent [lon,lat,name,...]) -----
+  const POI_KIND = { bench: 'bench', waste_basket: 'bin', drinking_water: 'water', fountain: 'fountain' };
+  const pois = { bench: [], lamp: [], bin: [], water: [], rent: [], fountain: [] };
+  for (const e of rawPois.elements) {
+    if (e.type !== 'node') continue;
+    const t = e.tags || {};
+    const lon = round6(e.lon), lat = round6(e.lat);
+    if (t.highway === 'street_lamp') pois.lamp.push(lon, lat);
+    else if (t.amenity === 'bicycle_rental') pois.rent.push(lon, lat, t.name || t.operator || 'YouBike');
+    else if (POI_KIND[t.amenity]) pois[POI_KIND[t.amenity]].push(lon, lat);
+  }
+
   const out = {
     source: 'OpenStreetMap contributors', license: 'ODbL 1.0',
-    note: 'around Daan start; buildings=[height_m,lon,lat,...]; roads=[classCode,width_m,lon,lat,...]; areas=[kindCode,lon,lat,...]; trees=[lon,lat,...]',
+    note: 'around Daan start; buildings=[height_m,lon,lat,...]; roads=[classCode,width_m,lon,lat,...]; areas=[kindCode,lon,lat,...]; trees=[lon,lat,...]; pois={bench,lamp,bin,water,fountain:[lon,lat,...],rent:[lon,lat,name,...]}',
     center: [C.lon, C.lat], radius: R, generated: new Date().toISOString().slice(0, 10),
     roadClasses: ROAD_CLASSES, areaKinds: AREA_KINDS,
-    buildings, roads, areas, trees,
+    buildings, roads, areas, trees, pois,
   };
   fs.writeFileSync(OUT, JSON.stringify(out));
   console.log('local: buildings', buildings.length, 'roads', roads.length, 'areas', areas.length, 'trees', trees.length / 2,
+    'pois', Object.entries(pois).map(([k, v]) => k + '=' + (k === 'rent' ? v.length / 3 : v.length / 2)).join(' '),
     'size', (fs.statSync(OUT).size / 1024).toFixed(0) + ' KB');
 })().catch(e => { console.error('ERR', e.stack); process.exit(1); });
