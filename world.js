@@ -56,18 +56,27 @@ export async function loadMapData() {
 
 export function getMapData() { return mapData; }
 
-// ---------- 世界座標系 ----------
-// 1 世界單位水平 ≈ 2.25 km、垂直 = 222 m → 地形起伏誇張約 10×;道路/河寬用相近比例,避免在島尺度消失
-export const LON0 = 120.0, LAT0 = 25.8, DEG2U = 45;
-export const wx = lon => (lon - LON0) * DEG2U;
-export const wz = lat => (LAT0 - lat) * DEG2U;
-export const V_SCALE = 0.0045;
-const BOUNDS = { lonW: 119.53, lonE: 122.34, latN: 25.82, latS: 20.64 };
+// ---------- 世界座標系(1 世界單位 = 1 公尺,水平垂直皆 1:1) ----------
+// 等距圓柱投影,以台灣中心緯度 23.5°N 的 WGS84 公尺/度為基準
+export const LON0 = 120.0, LAT0 = 25.8;
+export const KX = 102141.035, KY = 110751.056; // WGS84 每度公尺數 @ 23.5°N
+export const V_SCALE = 1;
+export const wx = lon => (lon - LON0) * KX;
+export const wz = lat => (LAT0 - lat) * KY;
+export const lonOf = x => x / KX + LON0;
+export const latOf = z => LAT0 - z / KY;
+export const BOUNDS = { lonW: 119.53, lonE: 122.34, latN: 25.82, latS: 20.64 };
+// 當地緯度的真實 WGS84 每度公尺數,用於速度/里程換算(投影誤差 ≤2.4%)
+export function metersPerDeg(lat) {
+  const s = Math.sin(lat * Math.PI / 180), w = Math.sqrt(1 - 0.00669437999014 * s * s);
+  return [6378137 * Math.cos(lat * Math.PI / 180) * Math.PI / 180 / w,
+    6378137 * (1 - 0.00669437999014) * Math.PI / 180 / (w * w * w)];
+}
 let TG = null, TX = 0, TY = 0; // 地形網格高度(公尺),layout: iy=0 南 → iy=TY 北;row stride = TX+1
 
 // 與 buildTerrain 網格三角形完全一致的高度插值,讓自行車/地標/緯帶貼合渲染地形
 export function heightAt(x, z) {
-  const lon = x / DEG2U + LON0, lat = LAT0 - z / DEG2U;
+  const lon = lonOf(x), lat = latOf(z);
   if (!TG) return heightM(lon, lat) * V_SCALE;
   const u = Math.max(0, Math.min(1, (lon - BOUNDS.lonW) / (BOUNDS.lonE - BOUNDS.lonW)));
   const v = Math.max(0, Math.min(1, (lat - BOUNDS.latS) / (BOUNDS.latN - BOUNDS.latS)));
@@ -105,7 +114,7 @@ function getLakeIndex() {
 function lakeLevelAt(x, z) {
   const idx = getLakeIndex();
   if (!idx.length) return -Infinity;
-  const lon = x / DEG2U + LON0, lat = LAT0 - z / DEG2U;
+  const lon = lonOf(x), lat = latOf(z);
   for (const L of idx) {
     if (lon >= L.minLon && lon <= L.maxLon && lat >= L.minLat && lat <= L.maxLat && pointInRing(lon, lat, L.p)) {
       return L.level * V_SCALE;
@@ -209,7 +218,7 @@ export function buildTerrain(scene, segX = 768, segY = 1536) {
   }
   // 依海拔 + 坡度 + 地覆(位置噪声)上色;地覆色塊打破均一流綠(頂點數值 = 公尺)
   const col = new Float32Array(pos.count * 3);
-  const cellLonM = (rl / segX) * 111320, cellLatM = (rt / segY) * 111320;
+  const cellLonM = (rl / segX) * KX, cellLatM = (rt / segY) * KY;
   for (let iy = 0; iy < RY; iy++) {
     const lat = latS + (iy / segY) * rt, cosLat = Math.cos(lat * Math.PI / 180);
     for (let ix = 0; ix < RX; ix++) {
@@ -255,11 +264,11 @@ export function buildTerrain(scene, segX = 768, segY = 1536) {
 // ---------- 海面 ----------
 export function buildWater(scene) {
   const water = new THREE.Mesh(
-    new THREE.PlaneGeometry(400, 500, 32, 32),
+    new THREE.PlaneGeometry(1200000, 1200000, 16, 16),
     new THREE.MeshPhongMaterial({ color: 0x2470b3, transparent: true, opacity: 0.82, shininess: 85, specular: 0x557799 })
   );
   water.rotation.x = -Math.PI / 2;
-  water.position.y = 0.02;
+  water.position.set((wx(BOUNDS.lonW) + wx(BOUNDS.lonE)) / 2, 0.02, (wz(BOUNDS.latN) + wz(BOUNDS.latS)) / 2);
   water.name = 'water';
   scene.add(water);
   return water;
@@ -271,14 +280,14 @@ export function animateWater(water, time) {
   const pos = water.geometry.attributes.position;
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i), y = pos.getY(i);
-    pos.setZ(i, Math.sin(x * 0.12 + time * 1.2) * 0.025 + Math.cos(y * 0.1 + time * 0.9) * 0.018);
+    pos.setZ(i, Math.sin(x * 0.017 + time * 1.2) * 0.35 + Math.cos(y * 0.013 + time * 0.9) * 0.25);
   }
   pos.needsUpdate = true;
   water.geometry.computeVertexNormals();
 }
 
 // ---------- 帶狀幾何工具 ----------
-const STEP = 0.22; // 沿線取樣間距(≈ 地形網格一格,確保貼地)
+const STEP = 400; // 沿線取樣間距(公尺,≈ 地形網格一格,確保貼地)
 
 function samplePath(flat, start) {
   const out = [];
@@ -309,14 +318,15 @@ function perp(pts, i) {
   return [-tz, tx];
 }
 
-// 單層帶狀面(河川、鐵軌中心線):可選擇平截面(flatCross)或沿兩側地形
-function addStrip(B, pts, width, color, offset, flatCross, deck) {
+// 單層帶狀面(河川、鐵軌中心線):可選擇平截面(flatCross)或沿兩側地形;lateral = 中心線側移(公尺)
+function addStrip(B, pts, width, color, offset, flatCross, deck, lateral = 0) {
   const n = pts.length; if (n < 2) return;
   const half = width / 2, base = B.pos.length / 3;
   for (let i = 0; i < n; i++) {
     const [px, pz] = pts[i], [ox, oz] = perp(pts, i);
-    const lx = px + ox * half, lz = pz + oz * half, rx = px - ox * half, rz = pz - oz * half;
-    const yc = surfaceY(px, pz, deck);
+    const cx = px + ox * lateral, cz = pz + oz * lateral;
+    const lx = cx + ox * half, lz = cz + oz * half, rx = cx - ox * half, rz = cz - oz * half;
+    const yc = surfaceY(cx, cz, deck);
     if (flatCross) {
       const y = yc + offset;
       pushVert(B, lx, y, lz, color); pushVert(B, rx, y, rz, color);
@@ -339,8 +349,8 @@ function addRibbon(B, pts, width, topColor, sideColor, offset) {
     const [px, pz] = pts[i], [ox, oz] = perp(pts, i);
     const lx = px + ox * half, lz = pz + oz * half, rx = px - ox * half, rz = pz - oz * half;
     const yTop = surfaceY(px, pz, true) + offset;
-    const bl = Math.min(heightAt(lx, lz) - 0.12, yTop - 0.03);
-    const br = Math.min(heightAt(rx, rz) - 0.12, yTop - 0.03);
+    const bl = Math.min(heightAt(lx, lz) - 0.05, yTop - 0.3);
+    const br = Math.min(heightAt(rx, rz) - 0.05, yTop - 0.3);
     pushVert(B, lx, yTop, lz, topColor);  // 0 topL
     pushVert(B, rx, yTop, rz, topColor);  // 1 topR
     pushVert(B, lx, bl, lz, sideColor);   // 2 botL
@@ -384,7 +394,7 @@ export function buildRivers(scene) {
   const B = makeBuilder(color);
   for (const r of mapData.rivers || []) {
     const pts = samplePath(r, 1);
-    if (pts.length >= 2) addStrip(B, pts, r[0], color, 0.045, false, false);
+    if (pts.length >= 2) addStrip(B, pts, r[0], color, 0.15, false, false);
   }
   return finishMesh(B, 'rivers_osm', scene, WATER_SPEC);
 }
@@ -413,11 +423,11 @@ export function buildLakes(scene) {
 }
 
 // ---------- 真實公路(國道/省道) ----------
-// 路寬是真實比例(40-130 m)級別的細帶,不再是佔滿盆地的 0.24-0.46 單位平台
+// 路寬為真實公尺:國道約 36 m、省道 24 m、主要道路 16 m
 const ROAD_STYLE = {
-  motorway: { w: 0.06, top: [0.33, 0.34, 0.37], side: [0.21, 0.22, 0.24] },
-  trunk:    { w: 0.045, top: [0.38, 0.39, 0.41], side: [0.24, 0.25, 0.27] },
-  primary:  { w: 0.032, top: [0.44, 0.45, 0.47], side: [0.27, 0.28, 0.30] },
+  motorway: { w: 36, top: [0.33, 0.34, 0.37], side: [0.21, 0.22, 0.24] },
+  trunk:    { w: 24, top: [0.38, 0.39, 0.41], side: [0.24, 0.25, 0.27] },
+  primary:  { w: 16, top: [0.44, 0.45, 0.47], side: [0.27, 0.28, 0.30] },
 };
 export function buildRoads(scene) {
   const out = [];
@@ -427,7 +437,7 @@ export function buildRoads(scene) {
     const B = makeBuilder(top);
     for (const flat of (mapData.roads && mapData.roads[cls]) || []) {
       const pts = samplePath(flat, 0);
-      if (pts.length >= 2) addRibbon(B, pts, style.w, top, side, 0.06); // 高於河面 0.045, 跨河時橋面在上
+      if (pts.length >= 2) addRibbon(B, pts, style.w, top, side, 0.35); // 高於河面 0.15 m, 跨河時橋面在上
     }
     const mesh = finishMesh(B, 'roads_' + cls, scene);
     if (mesh) out.push(mesh);
@@ -442,8 +452,8 @@ export function buildRails(scene) {
   for (const flat of mapData.rails || []) {
     const pts = samplePath(flat, 0);
     if (pts.length < 2) continue;
-    addRibbon(bed, pts, 0.055, bedTop, bedSide, 0.07);
-    addStrip(steelV, pts, 0.02, steel, 0.085, true, true);
+    addRibbon(bed, pts, 10, bedTop, bedSide, 0.45); // 道床 10 m
+    for (const lat of [-0.7175, 0.7175]) addStrip(steelV, pts, 0.08, steel, 0.55, true, true, lat); // 標準軌 1.435 m
   }
   return [finishMesh(bed, 'railways_osm', scene), finishMesh(steelV, 'rails_steel', scene)];
 }

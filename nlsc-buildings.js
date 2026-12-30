@@ -21,6 +21,13 @@ async function readCityBinary(layerId) {
   const vcount = dv.getUint32(0, true);
   if (vcount === 0 || buf.byteLength < 8 + vcount * 24) return null;
   const positions = new Float32Array(buf, 8, vcount * 3);
+  // shortcut: 既有 city_*.bin 以舊世界單位烘焙(x=(lon-120)*45, z=(25.8-lat)*45, y=m*0.0045);
+  // 載入時換算為公尺(world.js KX/KY、V_SCALE=1)。以更新後的 bake-buildings.js 重烘即可移除本段。
+  for (let i = 0; i < vcount * 3; i += 3) {
+    positions[i] *= 102141.035 / 45;
+    positions[i + 1] *= 1 / 0.0045;
+    positions[i + 2] *= 110751.056 / 45;
+  }
   const uvs = new Float32Array(buf, 8 + vcount * 12, vcount * 2);
   const colors = new Uint8Array(buf, 8 + vcount * 20, vcount * 4);
   return { positions, uvs, colors, vcount };

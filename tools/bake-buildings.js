@@ -5,8 +5,8 @@ function get(url) { return new Promise((res, rej) => { https.get(url, { headers:
 const BASE = 'https://i3s.nlsc.gov.tw/building/i3s/SceneServer';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-// world coordinate system (matches world.js)
-const LON0 = 120.0, LAT0 = 25.8, DEG2U = 45, V_SCALE = 0.0045;
+// world coordinate system (matches world.js: 1 unit = 1 m, WGS84 at 23.5°N)
+const LON0 = 120.0, LAT0 = 25.8, KX = 102141.035, KY = 110751.056;
 
 function decodeGeometry(buf) {
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
@@ -73,9 +73,9 @@ function decodeGeometry(buf) {
         const lon = mbs[0] + g.positions[v * 3];
         const lat = mbs[1] + g.positions[v * 3 + 1];
         const height = mbs[2] + g.positions[v * 3 + 2];
-        const wx = (lon - LON0) * DEG2U;
-        const wz = (LAT0 - lat) * DEG2U;
-        const wy = height * V_SCALE;
+        const wx = (lon - LON0) * KX;
+        const wz = (LAT0 - lat) * KY;
+        const wy = height;
         allPositions.push(wx, wy, wz);
         allUVs.push(g.uvs[v * 2], g.uvs[v * 2 + 1]);
         allColors.push(g.colors[v * 4], g.colors[v * 4 + 1], g.colors[v * 4 + 2], g.colors[v * 4 + 3]);

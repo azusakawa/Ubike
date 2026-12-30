@@ -10,11 +10,11 @@ const inB = (lon, lat) => lon >= B.lonW - EPS && lon <= B.lonE + EPS && lat >= B
 const lineM = pts => { let s = 0; for (let i = 2; i < pts.length; i += 2) { const la = (pts[i - 1] + pts[i + 1]) / 2; s += Math.hypot((pts[i] - pts[i - 2]) * 111320 * Math.cos(la * Math.PI / 180), (pts[i + 1] - pts[i - 1]) * 111320); } return s; };
 const ringAreaKm2 = pts => { let a = 0, n = pts.length; const k = Math.cos(pts[1] * Math.PI / 180); for (let i = 0; i < n; i += 2) { const j = (i + 2) % n; a += pts[i] * k * pts[j + 1] - pts[j] * k * pts[i + 1]; } return Math.abs(a / 2) * (Math.PI / 180 * 6371000) ** 2 / 1e6; };
 
-// ---- rivers: [width, lon, lat, ...]
+// ---- rivers: [width_m, lon, lat, ...]
 let riverKm = 0;
 if (!Array.isArray(d.rivers) || d.rivers.length < 100) fail('rivers missing/short');
 for (const r of d.rivers) {
-  if (!(r[0] >= 0.1 && r[0] <= 1.2)) { fail('river width ' + r[0]); break; }
+  if (!(r[0] >= 5 && r[0] <= 3000)) { fail('river width(m) ' + r[0]); break; }
   if ((r.length - 1) % 2 || r.length < 5) { fail('river shape'); break; }
   for (let i = 1; i < r.length; i += 2) if (!Number.isFinite(r[i]) || !Number.isFinite(r[i + 1]) || !inB(r[i], r[i + 1])) { fail('river coord ' + r[i] + ',' + r[i + 1]); i = r.length; break; }
   riverKm += lineM(r.slice(1)) / 1000;
