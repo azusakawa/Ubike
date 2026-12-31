@@ -1,15 +1,13 @@
-// nlsc-buildings.js — load baked NLSC building geometry from local binaries
+// nlsc-buildings.js — load baked NLSC building geometry from local binaries (all cities, no clip)
 // Binary format per city: [vcount u32][reserved u32][positions f32×3][uvs f32×2][colors u8×4 (RGB + alpha 255)]
 // Colors are pre-baked by tools/bake-building-colors.js (atlas texel × geometry color per vertex)
 import * as THREE from 'three';
 import { facadeMaterial } from './facade.js';
-import { LOCAL_CENTER, LOCAL_CLIP_RADIUS, registerNlscRoofs } from './local.js';
-import { wx, wz } from './world.js';
+import { registerNlscBuildings } from './local.js';
 
 const NUM_LAYERS = 22; // layers 0-21 are the main city layers
-const CLIP_X = wx(LOCAL_CENTER.lon), CLIP_Z = wz(LOCAL_CENTER.lat);
 
-// read one baked city binary, return {positions: Float32Array, uvs: Float32Array, colors: Uint8Array}
+// read one baked city binary, return {positions, uvs, colors, vcount}
 async function readCityBinary(layerId) {
   const url = 'buildings/city_' + layerId + '.bin';
   let buf;
@@ -34,30 +32,7 @@ async function readCityBinary(layerId) {
   }
   const uvs = new Float32Array(buf, 8 + vcount * 12, vcount * 2);
   const colors = new Uint8Array(buf, 8 + vcount * 20, vcount * 4);
-
-  // 起點近景半徑內改由 mapdata/local.json 的 OSM 建築呈現:移除範圍內的 NLSC 三角面,避免重複疊圖
-  const tris = Math.floor(vcount / 3);
-  let dropped = 0;
-  const keep = new Uint8Array(tris);
-  for (let t = 0; t < tris; t++) {
-    const b = t * 9;
-    const cx = (positions[b] + positions[b + 3] + positions[b + 6]) / 3;
-    const cz = (positions[b + 2] + positions[b + 5] + positions[b + 8]) / 3;
-    if (Math.hypot(cx - CLIP_X, cz - CLIP_Z) < LOCAL_CLIP_RADIUS) { dropped++; continue; }
-    keep[t] = 1;
-  }
-  if (!dropped) return { positions, uvs, colors, vcount };
-  const nv = vcount - dropped * 3;
-  const p2 = new Float32Array(nv * 3), c2 = new Uint8Array(nv * 4);
-  let dp = 0;
-  for (let t = 0; t < tris; t++) {
-    if (!keep[t]) continue;
-    const v = t * 3;
-    p2.set(positions.subarray(v * 3, v * 3 + 9), dp * 3);
-    c2.set(colors.subarray(v * 4, v * 4 + 12), dp * 4);
-    dp += 3;
-  }
-  return { positions: p2, uvs, colors: c2, vcount: nv };
+  return { positions, uvs, colors, vcount };
 }
 
 // build a Three.js mesh from a baked city binary
@@ -72,7 +47,7 @@ function buildCityMesh(city) {
   return mesh;
 }
 
-// load all baked city binaries and add to scene
+// load all baked city binaries, register wall/roof colliders island-wide, add to scene
 export async function loadBuildings(scene) {
   const group = new THREE.Group();
   group.name = 'nlsc_buildings';
@@ -83,7 +58,7 @@ export async function loadBuildings(scene) {
   const cities = await Promise.all(tasks);
   for (const city of cities) {
     if (city) {
-      registerNlscRoofs(city.positions); // 屋頂三角面當碰撞/相機遮擋體
+      registerNlscBuildings(city.positions); // 全台官方建築:牆面線段 + 屋頂三角面 → 碰撞/相機/OSM 重疊過濾
       group.add(buildCityMesh(city));
       totalVerts += city.vcount;
     }

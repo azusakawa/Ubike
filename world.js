@@ -37,6 +37,38 @@ export function heightM(lon, lat) {
 // ---------- 真實 OSM 向量資料(mapdata/osm.json,由 tools/bake-osm.js 產生) ----------
 let mapData = { rivers: [], roads: { motorway: [], trunk: [], primary: [] }, rails: [], lakes: [] };
 let lakeIndex = null;
+// 全島都市範圍(OSM place 節點圓盤,mapdata/urban.json):用於地形水泥灰鋪面
+let urbanCells = null, urbanPlaces = null;
+function buildUrbanIndex() {
+  urbanCells = new Map(); urbanPlaces = [];
+  if (!urbanIndex) return;
+  const arr = urbanIndex.places || [];
+  const key = (cx, cz) => cx * 65536 + cz;
+  for (let i = 0; i + 2 < arr.length; i += 3) {
+    const lon = arr[i], lat = arr[i + 1], r = arr[i + 2], id = urbanPlaces.length;
+    urbanPlaces.push(lon, lat, r);
+    // 圓盤 bbox(經緯度)覆蓋的 0.1° 格
+    const dLat = r / KY, dLon = r / (KX * Math.cos(lat * Math.PI / 180) * 0.97);
+    const cx0 = Math.floor((lon - dLon) / 0.1), cx1 = Math.floor((lon + dLon) / 0.1);
+    const cz0 = Math.floor((lat - dLat) / 0.1), cz1 = Math.floor((lat + dLat) / 0.1);
+    for (let cx = cx0; cx <= cx1; cx++) for (let cz = cz0; cz <= cz1; cz++) {
+      const k = key(cx, cz); let a = urbanCells.get(k);
+      if (!a) urbanCells.set(k, a = []);
+      a.push(id);
+    }
+  }
+}
+let urbanIndex = null;
+function inUrban(lon, lat) {
+  if (!urbanCells) return false;
+  const list = urbanCells.get(Math.floor(lon / 0.1) * 65536 + Math.floor(lat / 0.1));
+  if (!list) return false;
+  for (const id of list) {
+    const o = id * 3, dx = (lon - urbanPlaces[o]) * KX, dz = (lat - urbanPlaces[o + 1]) * KY, r = urbanPlaces[o + 2];
+    if (dx * dx + dz * dz <= r * r) return true;
+  }
+  return false;
+}
 
 export async function loadMapData() {
   try {
@@ -47,6 +79,15 @@ export async function loadMapData() {
     console.warn('OSM map data unavailable, 3D rivers/roads/lakes skipped:', e.message);
   }
   lakeIndex = null;
+  urbanIndex = null;
+  try {
+    const resp = await fetch('mapdata/urban.json');
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    urbanIndex = await resp.json();
+  } catch (e) {
+    console.warn('urban mask unavailable, terrain keeps rural tints:', e.message);
+  }
+  buildUrbanIndex();
   const r = mapData.roads || {};
   console.log('OSM map data: ' + mapData.rivers.length + ' river ways, ' + mapData.lakes.length + ' lakes, ' +
     ['motorway', 'trunk', 'primary'].map(k => (r[k] || []).length).reduce((a, b) => a + b, 0) + ' road ways, ' +
@@ -229,22 +270,25 @@ export function buildTerrain(scene, segX = 768, segY = 1536) {
         const hx1 = TG[iy * RX + Math.min(segX, ix + 1)], hx0 = TG[iy * RX + Math.max(0, ix - 1)];
         const hy1 = TG[Math.min(segY, iy + 1) * RX + ix], hy0 = TG[Math.max(0, iy - 1) * RX + ix];
         const slope = Math.atan(Math.hypot((hx1 - hx0) / (2 * cellLonM * cosLat), (hy1 - hy0) / (2 * cellLatM)));
-        // 地覆: 低海拔平緩=稻田/旱田/都市,中海拔=森林/草原,陡坡=灌叢,高海拔=枯黃
+        // 地覆: 城鎮(OSM place 圓盤,海拔 <500 m)=水泥鋪面;其餘低海拔=稻田/旱田/草原,中海拔=森林/草原,高海拔=灌叢/枯黃
         const n = fbm(lon * 6.0, lat * 6.0, 4);
-        const n2 = fbm(lon * 1.3 + 50, lat * 1.3 + 50, 3);
-        let lc;
-        if (m < 300) {
-          // 低海拔: 稻田/旱田/都市/草原混合(都市與旱田由較大尺度噪声決定)
-          lc = slope < 0.3 ? (n2 > 0.62 ? LANDCOVER.urban : (n > 0.5 ? LANDCOVER.paddy : LANDCOVER.field)) : LANDCOVER.grass;
-        } else if (m < 1200) lc = n > 0.5 ? LANDCOVER.forest : LANDCOVER.grass;
-        else if (m < 2200) lc = LANDCOVER.scrub;
-        else lc = LANDCOVER.dry;
-        const lcMix = 0.55 + 0.3 * n;
-        c = [c[0] + (lc[0] - c[0]) * lcMix, c[1] + (lc[1] - c[1]) * lcMix, c[2] + (lc[2] - c[2]) * lcMix];
-        // 陡坡趨勢向裸岩
-        const rockMix = Math.max(0, Math.min(1, (slope - 0.5) / 0.6)) * (m > 700 ? 0.6 : 0.3);
-        const rock = m > 900 ? [0.47, 0.45, 0.41] : [0.32, 0.38, 0.28];
-        c = [c[0] + (rock[0] - c[0]) * rockMix, c[1] + (rock[1] - c[1]) * rockMix, c[2] + (rock[2] - c[2]) * rockMix];
+        const urb = m < 500 && inUrban(lon, lat);
+        if (urb) {
+          const v = 0.54 + 0.10 * n; // 水泥灰,帶低頻明暗變化
+          c = [v + 0.015, v + 0.015, v];
+        } else {
+          let lc;
+          if (m < 300) lc = slope < 0.3 ? (n > 0.5 ? LANDCOVER.paddy : LANDCOVER.field) : LANDCOVER.grass;
+          else if (m < 1200) lc = n > 0.5 ? LANDCOVER.forest : LANDCOVER.grass;
+          else if (m < 2200) lc = LANDCOVER.scrub;
+          else lc = LANDCOVER.dry;
+          const lcMix = 0.55 + 0.3 * n;
+          c = [c[0] + (lc[0] - c[0]) * lcMix, c[1] + (lc[1] - c[1]) * lcMix, c[2] + (lc[2] - c[2]) * lcMix];
+          // 陡坡趨勢向裸岩
+          const rockMix = Math.max(0, Math.min(1, (slope - 0.5) / 0.6)) * (m > 700 ? 0.6 : 0.3);
+          const rock = m > 900 ? [0.47, 0.45, 0.41] : [0.32, 0.38, 0.28];
+          c = [c[0] + (rock[0] - c[0]) * rockMix, c[1] + (rock[1] - c[1]) * rockMix, c[2] + (rock[2] - c[2]) * rockMix];
+        }
       }
       col[i * 3] = s2l(c[0]); col[i * 3 + 1] = s2l(c[1]); col[i * 3 + 2] = s2l(c[2]);
     }
@@ -429,15 +473,54 @@ const ROAD_STYLE = {
   trunk:    { w: 24, top: [0.38, 0.39, 0.41], side: [0.24, 0.25, 0.27] },
   primary:  { w: 16, top: [0.44, 0.45, 0.47], side: [0.27, 0.28, 0.30] },
 };
+// ---------- 全島主要公路橋面/路面高度網格(供 groundAt 貼地:跨河高架橋面在上) ----------
+const DECK_CELL = 64;
+let deckGrid = null, deckSegs = null;
+function addDeckSeg(ax, az, bx, bz, ya, yb, half) {
+  const id = deckSegs.length / 7;
+  deckSegs.push(ax, az, bx, bz, ya, yb, half);
+  const ix0 = Math.floor((Math.min(ax, bx) - half) / DECK_CELL), ix1 = Math.floor((Math.max(ax, bx) + half) / DECK_CELL);
+  const iz0 = Math.floor((Math.min(az, bz) - half) / DECK_CELL), iz1 = Math.floor((Math.max(az, bz) + half) / DECK_CELL);
+  for (let ix = ix0; ix <= ix1; ix++) for (let iz = iz0; iz <= iz1; iz++) {
+    const k = ix * 65536 + iz; let a = deckGrid.get(k);
+    if (!a) deckGrid.set(k, a = []);
+    a.push(id);
+  }
+}
+// 回傳 (x,z) 所在主要公路(含橋面)頂面高度;不在路上回傳 -Infinity
+export function roadDeckAt(x, z) {
+  if (!deckGrid) return -Infinity;
+  const list = deckGrid.get(Math.floor(x / DECK_CELL) * 65536 + Math.floor(z / DECK_CELL));
+  if (!list) return -Infinity;
+  let best = -Infinity;
+  for (const id of list) {
+    const o = id * 7, ax = deckSegs[o], az = deckSegs[o + 1], bx = deckSegs[o + 2], bz = deckSegs[o + 3];
+    const dx = bx - ax, dz = bz - az, L2 = dx * dx + dz * dz;
+    const t = L2 ? Math.max(0, Math.min(1, ((x - ax) * dx + (z - az) * dz) / L2)) : 0;
+    const d = Math.hypot(x - (ax + t * dx), z - (az + t * dz));
+    if (d <= deckSegs[o + 6]) {
+      const y = deckSegs[o + 4] + (deckSegs[o + 5] - deckSegs[o + 4]) * t;
+      if (y > best) best = y;
+    }
+  }
+  return best;
+}
+
 export function buildRoads(scene) {
   const out = [];
-  for (const cls of ['motorway', 'trunk', 'primary']) {
+  deckGrid = new Map(); deckSegs = [];
+  // primary 以下由動態街廓(district.js)以真實路寬+人行道+標線繪製;全域只留 motorway/trunk 快速道路
+  for (const cls of ['motorway', 'trunk']) {
     const style = ROAD_STYLE[cls];
     const top = srgb(style.top), side = srgb(style.side);
     const B = makeBuilder(top);
     for (const flat of (mapData.roads && mapData.roads[cls]) || []) {
       const pts = samplePath(flat, 0);
-      if (pts.length >= 2) addRibbon(B, pts, style.w, top, side, 0.35); // 高於河面 0.15 m, 跨河時橋面在上
+      if (pts.length >= 2) {
+        addRibbon(B, pts, style.w, top, side, 0.35); // 高於河面 0.15 m, 跨河時橋面在上
+        const ys = pts.map(p => surfaceY(p[0], p[1], true) + 0.35);
+        for (let i = 0; i < pts.length - 1; i++) addDeckSeg(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], ys[i], ys[i + 1], style.w / 2);
+      }
     }
     const mesh = finishMesh(B, 'roads_' + cls, scene);
     if (mesh) out.push(mesh);
