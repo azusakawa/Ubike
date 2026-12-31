@@ -4,7 +4,7 @@
 //   樹木與街道家具(避開建築與車道),全部同時登記 local.js 物理網格(owner 可卸載)
 import * as THREE from 'three';
 import * as W from './world.js';
-import { facadeMaterial } from './facade.js';
+import { facadeMaterial, greenMaterial } from './facade.js';
 import { addSurfSeg, addSurfRing, addObstaclePoly, addObstacleCircle, addCrown, nlscRoofAt, groundAt } from './local.js';
 
 // 與 tools/bake-sectors.js 及 sectors.js 執行期解析器保持同步
@@ -25,11 +25,19 @@ const AREA_COLORS = {
   forest: [0.24, 0.42, 0.20], farmland: [0.56, 0.58, 0.34],
 };
 const CONCRETE = [0.64, 0.63, 0.60];
-const BLD_COLORS = [[0.78, 0.76, 0.72], [0.82, 0.77, 0.68], [0.64, 0.65, 0.67], [0.67, 0.50, 0.42],
-  [0.86, 0.86, 0.84], [0.72, 0.70, 0.64], [0.58, 0.63, 0.66]];
+// 建築色系/立面樣式(style 與 facade.js 同步): 米白、淺灰、淡卡其、暗紅磚、商辦玻璃帷幕
+const BLD_PALETTE = [
+  { col: [0.80, 0.78, 0.73], style: 0, upTo: 28 },
+  { col: [0.72, 0.72, 0.70], style: 1, upTo: 52 },
+  { col: [0.76, 0.69, 0.55], style: 2, upTo: 76 },
+  { col: [0.60, 0.36, 0.30], style: 3, upTo: 90 },
+  { col: [0.49, 0.58, 0.64], style: 4, upTo: 100 },
+];
+const pickBuildingStyle = h => BLD_PALETTE.find(s => h * 100 < s.upTo) || BLD_PALETTE[0];
 const C_WALK = lin([0.70, 0.69, 0.66]), C_CURB = lin([0.82, 0.81, 0.78]), C_SKIRT = lin([0.56, 0.55, 0.53]);
 const C_MARK = lin([0.93, 0.93, 0.91]), C_YELLOW = lin([0.93, 0.80, 0.30]);
-const C_SOFFIT = lin([0.58, 0.56, 0.53]);
+const C_SOFFIT = lin([0.74, 0.72, 0.69]);
+const C_EDGE = lin([0.78, 0.77, 0.74]); // 綠地與人行道交界的水泥緣石
 const CLASS_LIFT = [0.10, 0.08, 0.06, 0.04, 0.02, 0.0]; // primary..service 疊放次序(差距 > 同級偏差,路口重疊不會 Z-fighting)
 const PAVED_MAX = 5;
 const WALK_STEP = 3; // 有人行道的道路沿線每 3 m 一站,讓路口處的人行道切口精確
@@ -38,7 +46,7 @@ const WALK_STEP = 3; // 有人行道的道路沿線每 3 m 一站,讓路口處�
 const MAT = {
   road: new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }),
   mark: new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }),
-  green: new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }),
+  green: greenMaterial(),
   prop: new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }),
   water: new THREE.MeshPhongMaterial({ color: 0x2f6fa8, shininess: 85, specular: 0x557799, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }),
   facade: facadeMaterial({ vertexColors: true, side: THREE.DoubleSide, key: 'district' }),
@@ -65,13 +73,18 @@ const FX = (() => {
 })();
 
 // ---------- 幾何小工具 ----------
-function makeBuilder() { return { pos: [], col: [], idx: [] }; }
-function vert(B, x, y, z, c) { B.pos.push(x, y, z); B.col.push(c[0], c[1], c[2]); return B.pos.length / 3 - 1; }
+function makeBuilder(meta) { return { pos: [], col: [], idx: [], meta: meta ? [] : null }; }
+function vert(B, x, y, z, c, m) {
+  B.pos.push(x, y, z); B.col.push(c[0], c[1], c[2]);
+  if (B.meta) { if (m) B.meta.push(m[0], m[1], m[2]); else B.meta.push(0, 0, 0); }
+  return B.pos.length / 3 - 1;
+}
 function buildMesh(B, name, material) {
   if (!B || !B.pos.length) return null;
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(B.pos, 3));
   geo.setAttribute('color', new THREE.Float32BufferAttribute(B.col, 3));
+  if (B.meta) geo.setAttribute('aMeta', new THREE.Float32BufferAttribute(B.meta, 3));
   geo.setIndex(new THREE.BufferAttribute(new Uint32Array(B.idx), 1));
   geo.computeVertexNormals();
   const mesh = new THREE.Mesh(geo, material);
@@ -102,6 +115,20 @@ function ringArea(ring) {
   let a = 0;
   for (let i = 0; i < ring.length; i++) { const p = ring[i], q = ring[(i + 1) % ring.length]; a += p[0] * q[1] - q[0] * p[1]; }
   return a / 2;
+}
+// 多邊形向內微縮 d 公尺(CCW 環;用內角平分線,尖角處限制 miter 長度)
+function insetRing(ring, d) {
+  const n = ring.length, out = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const p0 = ring[(i - 1 + n) % n], p1 = ring[i], p2 = ring[(i + 1) % n];
+    let e0x = p1[0] - p0[0], e0z = p1[1] - p0[1], L0 = Math.hypot(e0x, e0z) || 1;
+    let e1x = p2[0] - p1[0], e1z = p2[1] - p1[1], L1 = Math.hypot(e1x, e1z) || 1;
+    const n0x = -e0z / L0, n0z = e0x / L0, n1x = -e1z / L1, n1z = e1x / L1;
+    const mx = n0x + n1x, mz = n0z + n1z, ml = Math.hypot(mx, mz);
+    const k = 2 * d / Math.max(0.5, ml);
+    out[i] = ml < 1e-5 ? [p1[0] + n0x * d, p1[1] + n0z * d] : [p1[0] + mx / ml * k, p1[1] + mz / ml * k];
+  }
+  return out;
 }
 function pointInRing(x, z, ring) {
   let inside = false;
@@ -239,14 +266,6 @@ function polyAt(pts, cum, s) {
   const t = (s - cum[lo]) / Math.max(1e-9, cum[lo + 1] - cum[lo]);
   return [pts[lo][0] + (pts[lo + 1][0] - pts[lo][0]) * t, pts[lo][1] + (pts[lo + 1][1] - pts[lo][1]) * t];
 }
-function dashLine(B, pts, halfW, yFn, col, dash, gap, skipStart, skipEnd) {
-  const cum = polyCum(pts), total = cum[cum.length - 1];
-  for (let s = skipStart; s + dash <= total - skipEnd; s += dash + gap) {
-    const a = polyAt(pts, cum, s), b = polyAt(pts, cum, s + dash);
-    if (Math.hypot(b[0] - a[0], b[1] - a[1]) < 0.3) continue;
-    stripMark(B, [a, b], halfW, yFn, col);
-  }
-}
 function subPolyline(pts, cum, s0, s1) {
   if (s1 <= s0 + 0.05) return [];
   const out = [polyAt(pts, cum, s0)];
@@ -284,29 +303,92 @@ function junctionInfo(ctx, r, ri, end, tx, tz) {
   const s0 = Math.max(1.8, ext + 1.2);
   return { s0, skip: s0 + 4.4 };
 }
+// 本路中段被其他道路端點「T 形接入」時(未切段),回傳要淨空的沿線區間
+function interiorJunctionSpans(r, ri, ends, cum) {
+  const spans = [];
+  for (const e of ends) {
+    if (e.ri === ri) continue;
+    let bestS = -1, bestD = 0.8;
+    for (let i = 0; i < r.pts.length - 1; i++) {
+      const a = r.pts[i], b = r.pts[i + 1], dx = b[0] - a[0], dz = b[1] - a[1], L2 = dx * dx + dz * dz;
+      const t = L2 ? Math.max(0, Math.min(1, ((e.x - a[0]) * dx + (e.z - a[1]) * dz) / L2)) : 0;
+      const qx = a[0] + dx * t, qz = a[1] + dz * t, d = Math.hypot(e.x - qx, e.z - qz);
+      if (d < bestD) { bestD = d; bestS = cum[i] + Math.sqrt(L2) * t; }
+    }
+    if (bestS < 0.5 || bestS > r.total - 0.5) continue; // 端點對端點由 junctionInfo 處理
+    const pa = polyAt(r.pts, cum, Math.max(0, bestS - 1.0)), pb = polyAt(r.pts, cum, Math.min(r.total, bestS + 1.0));
+    const lx = pb[0] - pa[0], lz = pb[1] - pa[1], ll = Math.hypot(lx, lz) || 1;
+    const sin = Math.abs((lx / ll) * e.tz - (lz / ll) * e.tx);
+    if (sin < JUNC_SIN) continue;
+    const R = (e.half + e.walk) / sin + 1.2 + 4.4; // 相交道路半寬(含人行道)+斑馬線/停止線區
+    spans.push([Math.max(0, bestS - R), Math.min(r.total, bestS + R)]);
+  }
+  return spans;
+}
+// 由 [0.8, total-0.8] 扣掉路口淨空區間,回傳可畫標線的線段
+function markPieces(total, spans) {
+  const end = total - 0.8, out = [];
+  if (end <= 0.8) return out;
+  let cur = 0.8;
+  const sp = spans.map(([a, b]) => [Math.max(0, a), Math.min(total, b)]).filter(([a, b]) => b > a).sort((p, q) => p[0] - q[0]);
+  for (const [a, b] of sp) {
+    if (b <= cur) continue;
+    if (a > cur + 0.4) out.push([cur, Math.min(a, end)]);
+    cur = Math.max(cur, b);
+    if (cur >= end) break;
+  }
+  if (cur < end - 0.4) out.push([cur, end]);
+  return out.filter(([a, b]) => b - a >= 0.4);
+}
 function addMarkings(ctx, rds) {
   const B = ctx.marks;
+  const ends = [];
+  for (let i = 0; i < rds.length; i++) {
+    const q = rds[i];
+    if (!q.paved) continue;
+    const n = q.pts.length, p0 = q.pts[0], p1 = q.pts[1], pn = q.pts[n - 1], pm = q.pts[n - 2];
+    const l0 = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) || 1, l1 = Math.hypot(pn[0] - pm[0], pn[1] - pm[1]) || 1;
+    const half = q.width / 2, walk = q.hasWalk ? WALK_W : 0;
+    ends.push({ ri: i, x: p0[0], z: p0[1], tx: (p1[0] - p0[0]) / l0, tz: (p1[1] - p0[1]) / l0, half, walk });
+    ends.push({ ri: i, x: pn[0], z: pn[1], tx: (pn[0] - pm[0]) / l1, tz: (pn[1] - pm[1]) / l1, half, walk });
+  }
   for (let ri = 0; ri < rds.length; ri++) {
     const r = rds[ri];
     if (!r.paved || r.code > 4) continue;
-    const pts = r.pts, n = pts.length;
+    const pts = r.pts, n = pts.length, cum = polyCum(pts);
     let t0x = pts[1][0] - pts[0][0], t0z = pts[1][1] - pts[0][1], L0 = Math.hypot(t0x, t0z) || 1;
     let t1x = pts[n - 1][0] - pts[n - 2][0], t1z = pts[n - 1][1] - pts[n - 2][1], L1 = Math.hypot(t1x, t1z) || 1;
     const j0 = junctionInfo(ctx, r, ri, false, t0x / L0, t0z / L0);
     const j1 = junctionInfo(ctx, r, ri, true, t1x / L1, t1z / L1);
-    const ss = j0 ? j0.skip : 0.8, se = j1 ? j1.skip : 0.8;
-    const yFn = (x, z) => ribbonHeight(r, x, z) + r.lift + 0.03;
-    if (r.total > ss + se + 1.5) {
-      if (r.code <= 2 && r.width >= 7) dashLine(B, pts, 0.09, yFn, C_YELLOW, 4, 6, ss, se);
-      if (r.width >= 13) {
-        for (const off of [r.width / 4, -r.width / 4]) dashLine(B, offsetLine(pts, off), 0.075, yFn, C_MARK, 4, 8, ss, se);
+    const spans = interiorJunctionSpans(r, ri, ends, cum);
+    if (j0) spans.push([0, j0.skip]);
+    if (j1) spans.push([r.total - j1.skip, r.total]);
+    const pieces = markPieces(r.total, spans);
+    const yBase = (x, z) => ribbonHeight(r, x, z) + r.lift;
+    const yY = (x, z) => yBase(x, z) + 0.022; // 黃線最低
+    const yW = (x, z) => yBase(x, z) + 0.036;
+    for (const [a, b] of pieces) {
+      if (r.code <= 2 && r.width >= 7) {
+        // 中央雙黃實線:止於路口 R 之外
+        for (const off of [0.11, -0.11]) {
+          const l = subPolyline(offsetLine(pts, off), cum, a, b);
+          if (l.length >= 2) stripMark(B, l, 0.06, yY, C_YELLOW);
+        }
       }
-    }
-    if (r.width >= 9) {
-      const cum = polyCum(pts);
-      for (const off of [r.width / 2 - 0.35, -(r.width / 2 - 0.35)]) {
-        const l = subPolyline(offsetLine(pts, off), cum, ss, r.total - se);
-        if (l.length >= 2) stripMark(B, l, 0.06, yFn, C_MARK);
+      if (r.width >= 13) {
+        for (const off of [r.width / 4, -r.width / 4]) {
+          const line = offsetLine(pts, off);
+          let s = a;
+          for (; s + 4 <= b + 1e-6; s += 12) {
+            stripMark(B, [polyAt(line, cum, s), polyAt(line, cum, s + 4)], 0.075, yW, C_MARK);
+          }
+        }
+      }
+      if (r.width >= 9) {
+        for (const off of [r.width / 2 - 0.35, -(r.width / 2 - 0.35)]) {
+          const l = subPolyline(offsetLine(pts, off), cum, a, b);
+          if (l.length >= 2) stripMark(B, l, 0.06, yW, C_MARK);
+        }
       }
     }
     if (r.width >= 7 && r.total >= 10) {
@@ -321,7 +403,7 @@ function drawJunction(ctx, r, fromStart, j) {
   const cum = polyCum(pts), total = cum[cum.length - 1];
   const s0 = j.s0;
   if (total < s0 + 5) return;
-  const yFn = (x, z) => ribbonHeight(r, x, z) + r.lift + 0.03;
+  const yFn = (x, z) => ribbonHeight(r, x, z) + r.lift + 0.052; // 斑馬線/停止線高於黃白標線
   // 斑馬線:沿路方向 3 m 寬(白條 0.5 m、間隔 0.5 m),位於橫向道路車道外緣之外
   const a = polyAt(pts, cum, s0), b = polyAt(pts, cum, s0 + 3.0);
   for (let u = -(w / 2 - 0.9); u <= w / 2 - 0.9 + 1e-6; u += 1.0) {
@@ -332,17 +414,17 @@ function drawJunction(ctx, r, fromStart, j) {
 }
 
 // ---------- 建築幾何 ----------
-function addWallQuad(B, a, b, y0, y1, c) {
+function addWallQuad(B, a, b, y0, y1, c, m) {
   const i0 = B.pos.length / 3;
-  vert(B, a[0], y0, a[1], c); vert(B, b[0], y0, b[1], c);
-  vert(B, b[0], y1, b[1], c); vert(B, a[0], y1, a[1], c);
+  vert(B, a[0], y0, a[1], c, m); vert(B, b[0], y0, b[1], c, m);
+  vert(B, b[0], y1, b[1], c, m); vert(B, a[0], y1, a[1], c, m);
   B.idx.push(i0, i0 + 2, i0 + 1, i0, i0 + 3, i0 + 2);
 }
-function addWalls(B, ring, y0, y1, col) {
+function addWalls(B, ring, y0, y1, col, m) {
   for (let i = 0; i < ring.length; i++) {
     const a = ring[i], b = ring[(i + 1) % ring.length];
     if (Math.hypot(a[0] - b[0], a[1] - b[1]) < 0.05) continue;
-    addWallQuad(B, a, b, y0, y1, col);
+    addWallQuad(B, a, b, y0, y1, col, m);
   }
 }
 function addFlatQuad(B, a, b, c, d, y, col) {
@@ -405,34 +487,42 @@ function wideRoadEdge(ctx, ring) {
     for (const s of list) {
       if (!s.wide) continue;
       const d = distToSeg(mx, mz, s.ax, s.az, s.bx, s.bz) - s.half;
-      if (d <= 3.0 && d < bd) { bd = d; best = i; }
+      if (d <= 3.1 && d < bd) { bd = d; best = i; }
     }
   }
   return best;
 }
 function addBuilding(ctx, entry) {
   const h = entry[0];
-  const ring = toRing(entry, 1);
+  let ring = toRing(entry, 1);
   if (ring.length < 3) return;
   let area = ringArea(ring);
   if (Math.abs(area) < 8) return;
   if (area < 0) { ring.reverse(); area = -area; }
-  let cx = 0, cz = 0, minH = 1e9, maxH = -1e9;
+  let cx = 0, cz = 0;
+  for (const p of ring) { cx += p[0]; cz += p[1]; }
+  cx /= ring.length; cz /= ring.length;
+  // 官方 NLSC 屋頂覆蓋:中心 + 頂點有 ≥50% 落在官方屋頂內就跳過(不重複疊圖)
+  let cov = nlscRoofAt(cx, cz) > 0 ? 1 : 0;
+  for (const p of ring) if (nlscRoofAt(p[0], p[1]) > 0) cov++;
+  if (cov / (ring.length + 1) >= 0.5) { ctx.st.skippedNlsc++; return; }
+  // 每棟輪廓內縮 5 cm:相鄰連棟共用牆面不再完全貼合,避免垂直閃爍
+  ring = insetRing(ring, 0.05);
+  if (Math.abs(ringArea(ring)) < 6) return;
+  let minH = 1e9, maxH = -1e9; cx = 0; cz = 0;
   for (const p of ring) {
     cx += p[0]; cz += p[1];
     const t = W.heightAt(p[0], p[1]);
     if (t < minH) minH = t; if (t > maxH) maxH = t;
   }
   cx /= ring.length; cz /= ring.length;
-  // 官方 NLSC 屋頂覆蓋:中心 + 頂點有 ≥50% 落在官方屋頂內就跳過(不重複疊圖)
-  let cov = nlscRoofAt(cx, cz) > 0 ? 1 : 0;
-  for (const p of ring) if (nlscRoofAt(p[0], p[1]) > 0) cov++;
-  if (cov / (ring.length + 1) >= 0.5) { ctx.st.skippedNlsc++; return; }
   const base = minH - 0.6;
   const gy = W.heightAt(cx, cz);
   const top = Math.max(gy + h, maxH + 2.5);
   if (top - base < 3) return;
-  const col = lin(BLD_COLORS[Math.floor(hash(cx * 0.013 + cz * 0.017) * BLD_COLORS.length) % BLD_COLORS.length]);
+  const sty = pickBuildingStyle(hash(cx * 0.013 + cz * 0.017));
+  const col = lin(sty.col);
+  const fmeta = [gy, sty.style, 0];
   // 記入排除樹/家具用的完整足跡
   let bx0 = 1e9, bx1 = -1e9, bz0 = 1e9, bz1 = -1e9;
   for (const p of ring) { bx0 = Math.min(bx0, p[0]); bx1 = Math.max(bx1, p[0]); bz0 = Math.min(bz0, p[1]); bz1 = Math.max(bz1, p[1]); }
@@ -458,12 +548,12 @@ function addBuilding(ctx, entry) {
   ctx.st.buildings++;
   if (inset) {
     ctx.st.arcades++;
-    const groundCol = [col[0] * 0.82, col[1] * 0.82, col[2] * 0.82];
-    addWalls(fac, inset, base, slabY, groundCol);
-    addWalls(fac, ring, slabY, top, col);
+    const groundCol = [col[0] * 0.5 + 0.32, col[1] * 0.5 + 0.31, col[2] * 0.5 + 0.29]; // 一樓明亮淺色牆
+    addWalls(fac, inset, base, slabY, groundCol, fmeta);
+    addWalls(fac, ring, slabY, top, col, fmeta);
     addRoof(fac, ring, top, col);
-    // 騎樓天花板(樓板底面):街面邊 a→b 與退縮邊 ia→ib 之間的斜面
-    addFlatQuad(prop, [ax, az], [ax + ex, az + ez], [ax + ex + nx * 2.5, az + ez + nz * 2.5], [ax + nx * 2.5, az + nz * 2.5], slabY, C_SOFFIT);
+    // 騎樓天花板(樓板底面,朝向下方):街面邊 a→b 與退縮邊之間的淺灰斜面
+    addFlatQuad(prop, [ax, az], [ax + ex, az + ez], [ax + ex + nx * 2.5, az + ez + nz * 2.5], [ax + nx * 2.5, az + nz * 2.5], slabY - 0.015, C_SOFFIT);
     // 街面邊方柱 0.36 m(略內縮 0.22 m 不凸出人行道)
     const cols = Math.max(2, Math.round(Math.hypot(ex, ez) / 4.2) + 1);
     const cc = [col[0] * 0.85, col[1] * 0.85, col[2] * 0.85];
@@ -474,7 +564,7 @@ function addBuilding(ctx, entry) {
       addObstacleCircle(ctx.owner, px, pz, 0.28, 0, base, slabY - base);
     }
   } else {
-    addWalls(fac, ring, base, top, col);
+    addWalls(fac, ring, base, top, col, fmeta);
     addRoof(fac, ring, top, col);
   }
   addParapet(prop, ring, top, col);
@@ -502,6 +592,28 @@ function addArea(B, ring, color, lift) {
     rec(a, mab, mca, d - 1); rec(mab, b, mbc, d - 1); rec(mca, mbc, c, d - 1); rec(mab, mbc, mca, d - 1);
   };
   for (const f of faces) rec(pts[f[0]], pts[f[1]], pts[f[2]], 3);
+}
+// 綠地外緣 15 cm 水泥緣石帶(貼合地形;ECW 環向內偏移)
+function addEdgeBorder(B, ring, w, lift, col) {
+  if (ring.length < 3 || Math.abs(ringArea(ring)) < 4) return;
+  const inner = insetRing(ring, w);
+  const n = ring.length;
+  for (let i = 0; i < n; i++) {
+    const a = ring[i], b = ring[(i + 1) % n], c = inner[(i + 1) % n], d = inner[i];
+    const k = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / 18));
+    for (let j = 0; j < k; j++) {
+      const t0 = j / k, t1 = (j + 1) / k;
+      const p = [
+        [a[0] + (b[0] - a[0]) * t0, a[1] + (b[1] - a[1]) * t0],
+        [a[0] + (b[0] - a[0]) * t1, a[1] + (b[1] - a[1]) * t1],
+        [d[0] + (c[0] - d[0]) * t1, d[1] + (c[1] - d[1]) * t1],
+        [d[0] + (c[0] - d[0]) * t0, d[1] + (c[1] - d[1]) * t0],
+      ];
+      const i0 = B.pos.length / 3;
+      for (const q of p) vert(B, q[0], W.heightAt(q[0], q[1]) + lift, q[1], col);
+      B.idx.push(i0, i0 + 1, i0 + 2, i0, i0 + 2, i0 + 3);
+    }
+  }
 }
 
 // ---------- 排除檢查(樹/街道家具 vs 建築、NLSC、道路、水) ----------
@@ -669,7 +781,7 @@ export function districtTotals() { return { ...TOTALS }; }
 
 export function buildDistrict(scene, owner, data) {
   const ctx = {
-    owner, fac: makeBuilder(), prop: makeBuilder(), road: makeBuilder(), path: makeBuilder(), marks: makeBuilder(),
+    owner, fac: makeBuilder(true), prop: makeBuilder(), road: makeBuilder(), path: makeBuilder(), marks: makeBuilder(),
     green: makeBuilder(), water: makeBuilder(),
     roadGrid: new Map(), bldGrid: new Map(), buildings: [], waters: [], parks: [], trees: [], fxBox: null, fxCyl: null,
     st: { buildings: 0, skippedNlsc: 0, arcades: 0, roads: 0, walks: 0, areas: 0, trees: 0, furniture: 0 },
@@ -747,6 +859,7 @@ export function buildDistrict(scene, owner, data) {
       const col = lin(green ? (AREA_COLORS[kind] || AREA_COLORS.grass) : CONCRETE);
       const lift = (green ? 0.118 : 0.102) + hash(ring[0][0] * 0.021 + ring[0][1] * 0.017) * 0.006;
       addArea(ctx.green, ring, col, lift);
+      if (green) addEdgeBorder(ctx.green, ringArea(ring) < 0 ? ring.slice().reverse() : ring, 0.15, lift + 0.012, C_EDGE);
       addSurfRing(owner, ring, lift);
       if (kind === 'park' || kind === 'garden') {
         let x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9;

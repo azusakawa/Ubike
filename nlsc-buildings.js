@@ -41,7 +41,7 @@ function buildCityMesh(city) {
   geo.setAttribute('position', new THREE.BufferAttribute(city.positions, 3));
   geo.setAttribute('color', new THREE.BufferAttribute(city.colors, 4, true)); // normalized u8
   geo.computeVertexNormals();
-  const mat = facadeMaterial({ vertexColors: true, side: THREE.DoubleSide, key: 'nlsc' });
+  const mat = facadeMaterial({ vertexColors: true, side: THREE.DoubleSide, key: 'nlsc', meta: false });
   const mesh = new THREE.Mesh(geo, mat);
   mesh.name = 'nlsc_buildings';
   return mesh;
