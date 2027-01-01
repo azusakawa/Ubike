@@ -76,8 +76,10 @@ const FX = (() => {
     // 屋頂水塔/冷氣、號誌燈、招牌
     mTank: new THREE.MeshPhongMaterial({ color: 0xc6ccd2, shininess: 95, specular: 0x99aabb }),
     mAC: L(0xb7b8b2), mSteel: L(0x7d838a),
-    mSignal: L(0x2c3034), mOff: L(0x1e2124),
-    mRed: L(0xff3b30, { emissive: 0xd9261c }), mAmber: L(0xffb300, { emissive: 0x1a1200 }), mGreen: L(0x2fe060, { emissive: 0x0f7a2c }),
+    mSignal: L(0x1d2125), mOff: L(0x14171a),
+    mRed: L(0xff3b30, { emissive: 0xe0241a }), mAmber: L(0xffb300, { emissive: 0xb87a00 }), mGreen: L(0x2fe060, { emissive: 0x0e8a30 }),
+    mSignGreen: L(0x1f7a4d), mSignWhite: L(0xf2f4f2),
+    disc: new THREE.CircleGeometry(0.5, 18),
     mSigns: [0x9e2f28, 0x2e5d8c, 0x2f7d4f, 0xc18a2a, 0xe4dfd0, 0x5a3f7a, 0x3c4046].map(c => L(c)),
   };
 })();
@@ -189,11 +191,13 @@ function stations(pts) {
 // 沿線雙側各一頂點的面帶(每面帶獨立頂點 → 路緣/人行道轉折保持銳利法線)
 function strip2(B, st, offA, yA, colA, offB, yB, colB, latA, latB) {
   const n = st.length, base = B.pos.length / 3;
+  const ar = Array.isArray;
+  const oa = ar(offA), ob = ar(offB), la = ar(latA), lb = ar(latB);
   for (let i = 0; i < n; i++) {
-    const s = st[i];
-    const a = vert(B, s.x + s.ox * offA, s.h + yA, s.z + s.oz * offA, colA);
-    const b = vert(B, s.x + s.ox * offB, s.h + yB, s.z + s.oz * offB, colB);
-    if (B.lat) { B.lat[a] = latA ?? 999; B.lat[b] = latB ?? 999; }
+    const s = st[i], o1 = oa ? offA[i] : offA, o2 = ob ? offB[i] : offB;
+    const a = vert(B, s.x + s.ox * o1, s.h + yA, s.z + s.oz * o1, colA);
+    const b = vert(B, s.x + s.ox * o2, s.h + yB, s.z + s.oz * o2, colB);
+    if (B.lat) { B.lat[a] = (la ? latA[i] : latA) ?? 999; B.lat[b] = (lb ? latB[i] : latB) ?? 999; }
   }
   for (let i = 0; i < n - 1; i++) {
     const a = base + i * 2, b = a + 2;
@@ -208,30 +212,45 @@ function resample(pts, step) {
   }
   return out;
 }
-// 人行道是否可用:內緣與外緣都不可落在其他車行道路的車道內(路口處切開人行道)
-function clearWalk(ctx, x, z, ri) {
+// 是否落在其他車行道路的車道內(可加緩衝 margin);同向延續段(同一條路被 OSM 切成多段,中心線幾乎重疊且平行)不算路口
+function inPaved(ctx, x, z, ri, margin, cx, cz, tx, tz) {
   const list = cellList(ctx.roadGrid, x, z);
-  if (!list) return true;
+  if (!list) return false;
   for (const s of list) {
     if (s.ri === ri || !s.paved) continue;
-    if (distToSeg(x, z, s.ax, s.az, s.bx, s.bz) < s.half + 0.3) return false;
+    if (tx !== undefined) {
+      const dx = s.bx - s.ax, dz = s.bz - s.az, L = Math.hypot(dx, dz) || 1, ux = dx / L, uz = dz / L;
+      if (Math.abs(tx * ux + tz * uz) > 0.985 && Math.abs((cx - s.ax) * uz - (cz - s.az) * ux) < 0.8) continue;
+    }
+    if (distToSeg(x, z, s.ax, s.az, s.bx, s.bz) < s.half + margin) return true;
   }
-  return true;
+  return false;
 }
-// 回傳 { 1:[[i0,i1],...], '-1':[...] } 兩側人行道可鋪設的連續站段
+// 人行道是否可用(留 0.3 m 緩衝,路口處切開人行道)
+function clearWalk(ctx, x, z, ri, cx, cz, tx, tz) { return !inPaved(ctx, x, z, ri, 0.3, cx, cz, tx, tz); }
+// 人行道可鋪寬度(0..WALK_W,0.25 m 級距):沿路緣法線往外取樣,碰到其他車行道路車道邊緣就停(不留縫)
+function walkWidth(ctx, s, side, hw0, ri, tx, tz) {
+  for (let w = 0.5; w <= WALK_W + 1e-6; w += 0.25) {
+    const d = hw0 + w;
+    if (inPaved(ctx, s.x + s.ox * d * side, s.z + s.oz * d * side, ri, 0, s.x, s.z, tx, tz)) return w - 0.25;
+  }
+  return WALK_W;
+}
+// 回傳 { runs:{1:[[i0,i1],...],'-1':[...]}, wid:{1:[...],'-1':[...]} } 兩側人行道可鋪的連續站段與各站寬度
+// 被平行巷弄/側車道擋住時只縮窄人行道而不整段挖空,路面與他路之間才不會露出地形
 function walkRuns(ctx, st, width, ri) {
-  const hw0 = width / 2, hw = hw0 + WALK_W, runs = { 1: [], [-1]: [] };
+  const hw0 = width / 2, runs = { 1: [], [-1]: [] }, wid = { 1: [], [-1]: [] };
   for (const side of [1, -1]) {
     let start = -1;
     for (let i = 0; i <= st.length; i++) {
-      const s = st[i];
-      const ok = !!s && clearWalk(ctx, s.x + s.ox * hw0 * side, s.z + s.oz * hw0 * side, ri) &&
-        clearWalk(ctx, s.x + s.ox * hw * side, s.z + s.oz * hw * side, ri);
+      const s = st[i], tx = s ? -s.oz : 0, tz = s ? s.ox : 0;
+      const w = s ? walkWidth(ctx, s, side, hw0, ri, tx, tz) : 0, ok = w >= 0.5;
+      wid[side][i] = ok ? w : 0;
       if (ok) { if (start < 0) start = i; }
       else if (start >= 0) { if (i - start >= 2) runs[side].push([start, i - 1]); start = -1; }
     }
   }
-  return runs;
+  return { runs, wid };
 }
 function addPavedRibbon(B, WK, st, width, lift, hasWalk, top, side, runs) {
   const hw0 = width / 2, hw = hw0 + WALK_W;
@@ -240,10 +259,11 @@ function addPavedRibbon(B, WK, st, width, lift, hasWalk, top, side, runs) {
   strip2(B, st, -hw0, lift, side, -hw0, lift - 0.7, side);
   if (!hasWalk) return;
   for (const sgn of [1, -1]) {
-    for (const [i0, i1] of runs[sgn]) {
-      const sub = st.slice(i0, i1 + 1), o = sgn;
-      strip2(B, sub, hw * o, lift + WALK_LIFT, C_SKIRT, hw * o, lift - 0.65, C_SKIRT);
-      strip2(WK, sub, hw * o, lift + WALK_LIFT, C_WALK, hw0 * o, lift + WALK_LIFT, C_WALK, WALK_W, 0);
+    const W = runs.wid[sgn], o = sgn;
+    for (const [i0, i1] of runs.runs[sgn]) {
+      const sub = st.slice(i0, i1 + 1), ws = W.slice(i0, i1 + 1), out = ws.map(w => (hw0 + w) * o);
+      strip2(B, sub, out, lift + WALK_LIFT, C_SKIRT, out, lift - 0.65, C_SKIRT);
+      strip2(WK, sub, out, lift + WALK_LIFT, C_WALK, hw0 * o, lift + WALK_LIFT, C_WALK, ws, 0);
       strip2(B, sub, hw0 * o, lift + WALK_LIFT, C_CURB, hw0 * o, lift, C_CURB);
     }
   }
@@ -772,12 +792,70 @@ function addTrees(ctx, data) {
   }
 }
 
-// ---------- 路口號誌(懸臂三燈)與沿路路燈(程序化,沿車行道路) ----------
-function addSignalsAndLamps(ctx, rds, addBoxF, addCylF) {
+// ---------- 路口轉角補面:人行道在路口被切開後,相鄰兩臂路緣交點到人行道外緣之間會露出地形,鋪上柏油補齊 ----------
+function addJunctionPads(ctx, rds) {
+  const seen = new Set(), top = lin([0.275, 0.28, 0.295]);
+  const tri = (a, b, c) => {
+    const ny = (b[1] - a[1]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[1] - a[1]);
+    if (ny < 0) { const t = b; b = c; c = t; }
+    const i0 = ctx.road.pos.length / 3, v = ctx.road.pos;
+    for (const q of [a, b, c]) vert(ctx.road, q[0], q[2], q[1], top);
+    ctx.road.idx.push(i0, i0 + 1, i0 + 2);
+  };
+  for (const r of rds) {
+    if (!r.paved) continue;
+    for (const end of [0, 1]) {
+      const p = end ? r.pts[r.pts.length - 1] : r.pts[0];
+      const key = Math.round(p[0] / 0.8) + ',' + Math.round(p[1] / 0.8);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const list = cellList(ctx.roadGrid, p[0], p[1]) || [];
+      const arms = [];
+      for (const s of list) {
+        if (!s.paved || distToSeg(p[0], p[1], s.ax, s.az, s.bx, s.bz) > 0.8) continue;
+        const dx = s.bx - s.ax, dz = s.bz - s.az, L = Math.hypot(dx, dz);
+        if (L < 0.5) continue;
+        const ux = dx / L, uz = dz / L, t = (p[0] - s.ax) * ux + (p[1] - s.az) * uz;
+        const qx = s.ax + ux * Math.max(0, Math.min(L, t)), qz = s.az + uz * Math.max(0, Math.min(L, t));
+        const mk = (ax, az) => arms.push({ ux: ax, uz: az, qx, qz, half: s.half, walk: s.walk, ri: s.ri, ang: Math.atan2(az, ax) });
+        if (t > 0.5 && t < L - 0.5) { mk(ux, uz); mk(-ux, -uz); } else if (t <= 0.5) mk(ux, uz); else mk(-ux, -uz);
+      }
+      const n = arms.length;
+      if (n < 2) continue;
+      arms.sort((a, b) => a.ang - b.ang);
+      for (let i = 0; i < n; i++) {
+        const A = arms[i], B = arms[(i + 1) % n];
+        const gap = B.ang + (i + 1 === n ? Math.PI * 2 : 0) - A.ang;
+        if (gap < 0.12 || gap > Math.PI - 0.05 || (A.walk <= 0 && B.walk <= 0)) continue; // 同向延續或無人行道不補
+        let nax = -A.uz, naz = A.ux; if (nax * B.ux + naz * B.uz < 0) { nax = -nax; naz = -naz; }
+        let nbx = -B.uz, nbz = B.ux; if (nbx * A.ux + nbz * A.uz < 0) { nbx = -nbx; nbz = -nbz; }
+        const det = nax * nbz - naz * nbx;
+        if (Math.abs(det) < 0.1) continue;
+        const bA = A.half + A.qx * nax + A.qz * naz, bB = B.half + B.qx * nbx + B.qz * nbz;
+        const cx = (bA * nbz - naz * bB) / det, cz = (nax * bB - bA * nbx) / det;
+        if (Math.hypot(cx - p[0], cz - p[1]) > 14) continue;
+        // 外緣多延伸 1 m:人行道站距 3 m,路口旁第一站可能離路緣 0.3~3.3 m,延伸段補滿站距造成的缺角
+        const wa = (A.walk > 0 ? A.walk : 0) + 1, wb = (B.walk > 0 ? B.walk : 0) + 1, ht = 0.02;
+        const yAt = (x, z) => Math.max(ribbonHeight(rds[A.ri], x, z) + rds[A.ri].lift, ribbonHeight(rds[B.ri], x, z) + rds[B.ri].lift) + ht;
+        const V = [[cx, cz], [cx + nax * wa, cz + naz * wa], [cx + nax * wa + nbx * wb, cz + naz * wa + nbz * wb], [cx + nbx * wb, cz + nbz * wb]]
+          .map(([x, z]) => [x, z, yAt(x, z)]);
+        const poly = [V[0], V[1], V[2], V[3]].filter((q, k, arr) => k === 0 || Math.hypot(q[0] - arr[k - 1][0], q[1] - arr[k - 1][1]) > 0.05);
+        if (poly.length >= 3) {
+          for (let k = 1; k + 1 < poly.length; k++) tri(poly[0], poly[k], poly[k + 1]);
+          addSurfRing(ctx.owner, poly.map(q => [q[0], q[1]]), Math.max(rds[A.ri].lift, rds[B.ri].lift) + ht);
+        }
+      }
+    }
+  }
+}
+
+// ---------- 路口號誌與沿路路燈(程序化,沿車行道路) ----------
+// 台灣車輛號誌樣式:懸臂式、橫向三色燈箱(面向來車由左至右紅/黃/綠)、每燈獨立遮光罩、吊掛於懸臂下,
+// 燈桿上另有行人號誌(上紅下綠)與懸臂上的綠底白框路名牌(無文字)
+function addSignalsAndLamps(ctx, rds, addBoxF, addCylF, addDiscF) {
   for (const r of rds) {
     if (!r.paved || r.width < 7) continue;
     const pts = r.pts, n = pts.length, cum = polyCum(pts), total = cum[cum.length - 1];
-    // --- 號誌:端點接其他車行道路時,在停止線旁(人行道靠路緣)設桿,懸臂伸向車道上方 ---
     if (r.code <= 4) for (const end of [0, 1]) {
       const p = end ? pts[n - 1] : pts[0], q = end ? pts[n - 2] : pts[1];
       let tx = p[0] - q[0], tz = p[1] - q[1]; const L = Math.hypot(tx, tz) || 1; tx /= L; tz /= L;
@@ -795,23 +873,38 @@ function addSignalsAndLamps(ctx, rds, addBoxF, addCylF) {
       if (ext < 0 || total < ext + 10) continue;
       const back = Math.max(1.8, ext + 1.2) + 0.5;
       const c = polyAt(pts, cum, end ? total - back : back); // 近停止線處
-      const rx = -tz, rz = tx; // 行進方向右側
+      const rx = -tz, rz = tx; // 行進方向右側(台灣靠右行駛,燈桿設於右側人行道)
       const off = r.width / 2 + 0.65, sx = c[0] + rx * off, sz = c[1] + rz * off;
       if (inBuilding(ctx, sx, sz, 0.3) || nlscRoofAt(sx, sz) > 0 || inWater(ctx, sx, sz) || inCarriageway(ctx, sx, sz, 0.25)) continue;
       const y = groundAt(sx, sz);
-      addCylF(FX.mPole, sx, y + 3.0, sz, 0.17, 6.0);
-      addObstacleCircle(ctx.owner, sx, sz, 0.22, 1, y, 6.0);
-      const dx = -rx, dz = -rz, armLen = Math.max(2.0, r.width / 2 - 0.4), yaw = Math.atan2(dx, dz);
-      addBoxF(FX.mPole, sx + dx * (armLen * 0.5 + 0.1), y + 5.78, sz + dz * (armLen * 0.5 + 0.1), 0.11, 0.11, armLen, yaw);
-      const hx = sx + dx * (armLen - 0.15), hz = sz + dz * (armLen - 0.15), hy = y + 5.36;
-      const yawF = Math.atan2(-tx, -tz), fx = -tx, fz = -tz;
-      addBoxF(FX.mSignal, hx, hy, hz, 0.36, 1.02, 0.26, yawF); // 燈箱(紅在上)
-      addBoxF(FX.mSignal, hx, hy + 0.57, hz, 0.5, 0.06, 0.4, yawF); // 遮光帽
+      addCylF(FX.mPole, sx, y + 3.1, sz, 0.18, 6.2);
+      addObstacleCircle(ctx.owner, sx, sz, 0.22, 1, y, 6.2);
+      const dx = -rx, dz = -rz, armLen = Math.max(2.4, r.width / 2 - 0.3), yaw = Math.atan2(dx, dz), armY = y + 5.86;
+      addBoxF(FX.mPole, sx + dx * (armLen * 0.5 + 0.1), armY, sz + dz * (armLen * 0.5 + 0.1), 0.12, 0.12, armLen, yaw); // 懸臂
+      const fx = -tx, fz = -tz, yawF = Math.atan2(fx, fz); // 燈面朝來車
+      const vxr = fz, vzr = -fx; // 面向來車時畫面右方
+      const hx = sx + dx * (armLen - 0.55), hz = sz + dz * (armLen - 0.55), hy = armY - 0.42;
+      addBoxF(FX.mPole, hx, armY - 0.13, hz, 0.07, 0.26, 0.07, yawF); // 吊架
+      addBoxF(FX.mSignal, hx, hy, hz, 1.24, 0.46, 0.20, yawF); // 橫向燈箱
       const lit = hash(seed + ext * 0.73 + end * 3.1) > 0.5 ? 0 : 2; // 0 紅 1 黃 2 綠
-      for (let j = 0; j < 3; j++) {
-        const ly = hy + (1 - j) * 0.31, mat = j === lit ? (j === 0 ? FX.mRed : j === 1 ? FX.mAmber : FX.mGreen) : FX.mOff;
-        addBoxF(mat, hx + fx * 0.135, ly, hz + fz * 0.135, 0.23, 0.23, 0.05, yawF);
+      const lens = [[FX.mRed, -0.40, 0], [FX.mAmber, 0, 1], [FX.mGreen, 0.40, 2]];
+      for (const [mat, lx, j] of lens) {
+        const ox = vxr * lx, oz = vzr * lx;
+        addDiscF(j === lit ? mat : FX.mOff, hx + ox + fx * 0.105, hy, hz + oz + fz * 0.105, yawF, 0.30);
+        addBoxF(FX.mSignal, hx + ox + fx * 0.11, hy + 0.195, hz + oz + fz * 0.11, 0.34, 0.035, 0.24, yawF); // 遮光罩
       }
+      // 懸臂上的路名牌(綠底白框)
+      const px = sx + dx * (armLen * 0.45), pz = sz + dz * (armLen * 0.45);
+      addBoxF(FX.mSignWhite, px + fx * 0.02, armY - 0.22, pz + fz * 0.02, 0.92, 0.30, 0.04, yawF);
+      addBoxF(FX.mSignGreen, px + fx * 0.045, armY - 0.22, pz + fz * 0.045, 0.86, 0.24, 0.03, yawF);
+      // 行人號誌(燈桿上,面向對側人行道;與本路車行燈相反)
+      const fp = -rx, fz2 = -rz, yawP = Math.atan2(fp, fz2), ppx = sx + fp * 0.22, ppz = sz + fz2 * 0.22, py = y + 2.75;
+      addBoxF(FX.mPole, ppx - fp * 0.1, py, ppz - fz2 * 0.1, 0.07, 0.07, 0.24, yawP);
+      addBoxF(FX.mSignal, ppx, py, ppz, 0.32, 0.60, 0.16, yawP);
+      addDiscF(lit === 0 ? FX.mGreen : FX.mOff, ppx + fp * 0.085, py - 0.14, ppz + fz2 * 0.085, yawP, 0.21);
+      addDiscF(lit === 0 ? FX.mOff : FX.mRed, ppx + fp * 0.085, py + 0.14, ppz + fz2 * 0.085, yawP, 0.21);
+      addBoxF(FX.mSignal, ppx + fp * 0.1, py + 0.14 + 0.13, ppz + fz2 * 0.1, 0.25, 0.03, 0.16, yawP);
+      addBoxF(FX.mSignal, ppx + fp * 0.1, py - 0.14 + 0.13, ppz + fz2 * 0.1, 0.25, 0.03, 0.16, yawP);
       ctx.st.furniture++;
     }
     // --- 路燈:沿路每 ~34 m 交錯兩側,距路緣 0.75 m(人行道上),避開其他道路/建築/水面 ---
@@ -835,9 +928,10 @@ function addSignalsAndLamps(ctx, rds, addBoxF, addCylF) {
 // ---------- 街道家具(OSM 節點;避開建築/NLSC/車道/水面) ----------
 function addFurniture(ctx, data, rds) {
   const pois = data.pois || {};
-  const boxParts = ctx.fxBox, cylParts = ctx.fxCyl;
+  const boxParts = ctx.fxBox, cylParts = ctx.fxCyl, discParts = ctx.fxDisc;
   const addBoxF = (mat, x, y, z, sx, sy, sz, rot) => { let a = boxParts.get(mat); if (!a) boxParts.set(mat, a = []); a.push(x, y, z, sx, sy, sz, rot); };
   const addCylF = (mat, x, y, z, d, h) => { let a = cylParts.get(mat); if (!a) cylParts.set(mat, a = []); a.push(x, y, z, d, h); };
+  const addDiscF = (mat, x, y, z, rot, d) => { let a = discParts.get(mat); if (!a) discParts.set(mat, a = []); a.push(x, y, z, rot, d); };
   const loc = (x, z, th, lx, lz) => [x + lx * Math.cos(th) + lz * Math.sin(th), z - lx * Math.sin(th) + lz * Math.cos(th)];
   const ok = (x, z, m) => !inBuilding(ctx, x, z, 0.25) && nlscRoofAt(x, z) === 0 && !inCarriageway(ctx, x, z, m) && !inWater(ctx, x, z);
   const forPts = (arr, fn) => { for (let i = 0; i + 1 < (arr || []).length; i += 2) fn(W.wx(arr[i]), W.wz(arr[i + 1]), i / 2); };
@@ -893,7 +987,7 @@ function addFurniture(ctx, data, rds) {
     for (const k of [-1.7, 0, 1.7]) { const [cx, cz] = loc(x, z, th, k, 0); addObstacleCircle(ctx.owner, cx, cz, 1.05, 4, y, 0.95); }
     ctx.st.furniture++;
   }
-  addSignalsAndLamps(ctx, rds, addBoxF, addCylF);
+  addSignalsAndLamps(ctx, rds, addBoxF, addCylF, addDiscF);
 }
 
 // ---------- 主建置 ----------
@@ -904,7 +998,7 @@ export function buildDistrict(scene, owner, data) {
   const ctx = {
     owner, fac: makeBuilder(true), prop: makeBuilder(), road: makeBuilder(false, true), walk: makeBuilder(false, true), path: makeBuilder(), marks: makeBuilder(),
     green: makeBuilder(), water: makeBuilder(),
-    roadGrid: new Map(), bldGrid: new Map(), buildings: [], waters: [], parks: [], trees: [], fxBox: new Map(), fxCyl: new Map(),
+    roadGrid: new Map(), bldGrid: new Map(), buildings: [], waters: [], parks: [], trees: [], fxBox: new Map(), fxCyl: new Map(), fxDisc: new Map(),
     st: { buildings: 0, skippedNlsc: 0, arcades: 0, roads: 0, walks: 0, areas: 0, trees: 0, furniture: 0 },
   };
 
@@ -939,14 +1033,37 @@ export function buildDistrict(scene, owner, data) {
       const side = [top[0] * 0.6, top[1] * 0.6, top[2] * 0.62];
       const runs = hasWalk ? walkRuns(ctx, st, width, ri) : null;
       addPavedRibbon(ctx.road, ctx.walk, st, width, lift, hasWalk, top, side, runs);
-      addSurfSeg(owner, pts, width / 2, lift);
+      // 路口端點:路面帶沿端點方向延伸跨到相交道路遠側路緣,補滿路口內(尤其斜交/錯位路口)未覆蓋的缺口
+      const extAt = (atEnd) => {
+        const q = atEnd ? r.pts[r.pts.length - 1] : r.pts[0], p2 = atEnd ? r.pts[r.pts.length - 2] : r.pts[1];
+        const tx = q[0] - p2[0], tz = q[1] - p2[1], L = Math.hypot(tx, tz) || 1;
+        const j = junctionInfo(ctx, r, ri, atEnd, tx / L, tz / L);
+        if (!j) return null;
+        const e = Math.min(40, j.s0 - 0.7), n = st.length, b = atEnd ? st[n - 1] : st[0], a = atEnd ? st[n - 2] : st[1];
+        const dx = b.x - a.x, dz = b.z - a.z, d = Math.hypot(dx, dz) || 1;
+        return { e, x: b.x + dx / d * e, z: b.z + dz / d * e, ox: b.ox, oz: b.oz, h: b.h + (b.h - a.h) / d * e };
+      };
+      const ex0 = extAt(false), ex1 = extAt(true);
+      if (ex0) addPavedRibbon(ctx.road, ctx.walk, [ex0, st[0]], width, lift, false, top, side, null);
+      if (ex1) addPavedRibbon(ctx.road, ctx.walk, [st[st.length - 1], ex1], width, lift, false, top, side, null);
+      const sPts = pts.slice();
+      if (ex0) sPts.unshift([ex0.x, ex0.z]);
+      if (ex1) sPts.push([ex1.x, ex1.z]);
+      addSurfSeg(owner, sPts, width / 2, lift);
       if (hasWalk) {
-        const mid = width / 2 + WALK_W / 2;
+        const hw0 = width / 2;
         let any = false;
-        for (const sgn of [1, -1]) for (const [i0, i1] of runs[sgn]) {
-          const line = [];
-          for (let i = i0; i <= i1; i++) { const s = st[i]; line.push([s.x + s.ox * mid * sgn, s.z + s.oz * mid * sgn]); }
-          addSurfSeg(owner, line, WALK_W / 2, lift + WALK_LIFT);
+        for (const sgn of [1, -1]) for (const [i0, i1] of runs.runs[sgn]) {
+          // 依實際人行道寬分段落物理面(被側車道擋住處較窄)
+          let line = [], half = 0;
+          const flush = () => { if (line.length >= 2) addSurfSeg(owner, line, half, lift + WALK_LIFT); line = []; };
+          for (let i = i0; i <= i1; i++) {
+            const s = st[i], w = runs.wid[sgn][i], mid = hw0 + w / 2;
+            if (line.length && Math.abs(w - half * 2) > 0.01) flush();
+            half = w / 2;
+            line.push([s.x + s.ox * mid * sgn, s.z + s.oz * mid * sgn]);
+          }
+          flush();
           any = true;
         }
         if (any) ctx.st.walks++;
@@ -959,6 +1076,7 @@ export function buildDistrict(scene, owner, data) {
     }
     ctx.st.roads++;
   }
+  addJunctionPads(ctx, rds);
   addMarkings(ctx, rds);
 
   // ----- 鋪面/綠地/水池 -----
@@ -1043,6 +1161,7 @@ export function buildDistrict(scene, owner, data) {
   };
   addInstanced(ctx.fxBox, FX.unit, 7, (d, a, o) => { d.rotation.set(0, a[o + 6], 0); d.scale.set(a[o + 3], a[o + 4], a[o + 5]); });
   addInstanced(ctx.fxCyl, FX.cyl, 5, (d, a, o) => { d.rotation.set(0, 0, 0); d.scale.set(a[o + 3], a[o + 4], a[o + 3]); });
+  addInstanced(ctx.fxDisc, FX.disc, 5, (d, a, o) => { d.rotation.set(0, a[o + 3], 0); d.scale.set(a[o + 4], a[o + 4], 1); });
 
   scene.add(group);
   for (const k of Object.keys(ctx.st)) TOTALS[k] += ctx.st[k];

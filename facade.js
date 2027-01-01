@@ -116,11 +116,13 @@ export function facadeMaterial({ vertexColors = true, side = THREE.DoubleSide, k
 export function greenMaterial() {
   const mat = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 });
   mat.onBeforeCompile = shader => {
-    shader.vertexShader = 'varying vec3 vWPos;\n' + shader.vertexShader.replace(
+    shader.vertexShader = 'varying vec3 vWPos;\n' + shader.vertexShader
+      .replace('#include <beginnormal_vertex>', '#include <beginnormal_vertex>\n  objectNormal = vec3(0.0, 1.0, 0.0);') // 平面綠地/鋪面一律朝上:避免三角切面法線不一造成塊狀明暗
+      .replace(
       '#include <begin_vertex>',
       `#include <begin_vertex>
   vWPos = (modelMatrix * vec4(position, 1.0)).xyz;`
-    );
+      );
     shader.fragmentShader = 'varying vec3 vWPos;\n' + GLSL_NOISE + shader.fragmentShader.replace(
       '#include <color_fragment>',
       `#include <color_fragment>
@@ -145,6 +147,6 @@ export function greenMaterial() {
   }`
     );
   };
-  mat.customProgramCacheKey = () => 'green-v3';
+  mat.customProgramCacheKey = () => 'green-v4';
   return mat;
 }
