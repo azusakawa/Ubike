@@ -9,6 +9,8 @@
   html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
   #hud { position: fixed; inset: 0; pointer-events: none;
     font-family: "Microsoft JhengHei", sans-serif; color: #fff; text-shadow: 0 1px 3px rgba(0,0,0,.7); }
+  #copyright { position: absolute; top: 14px; left: 12px; font-size: 11px; opacity: .85;
+    background: rgba(0,0,0,.35); padding: 3px 8px; border-radius: 6px; }
   #loc { position: absolute; top: 14px; left: 50%; transform: translateX(-50%);
     font-size: 24px; font-weight: bold; letter-spacing: 2px;
     background: rgba(0,0,0,.4); padding: 6px 22px; border-radius: 20px; }
@@ -61,6 +63,7 @@
   <div class="bar"><i id="lbar"></i></div>
 </div>
 <div id="hud">
+  <div id="copyright">© <span id="year"></span> Ubike 全台漫遊</div>
   <div id="loc"></div>
   <div id="bell">🔔 鈴〜鈴〜</div>
   <div id="nav"></div>
@@ -491,6 +494,9 @@ let waterMesh = null;
   setTimeout(() => ld.remove(), 600);
   animate();
 })();
+</script>
+<script>
+  document.getElementById('year').textContent = new Date().getFullYear();
 </script>
 </body>
 </html>
