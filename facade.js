@@ -1,5 +1,6 @@
 ﻿// facade.js — 程序化立面: 窗框+玻璃漸層+窗台、外牆磁磚/水泥雜訊、一樓店面、玻璃帷幕、草地噪點
 import * as THREE from 'three';
+import { usePBRSet } from './surfaces.js';
 
 export const GLSL_NOISE = `
 // 世界座標達 1e5 公尺級:先用小乘數降階再混合,避免大數相乘讓 fract 失去精度(雜訊整片變平)
@@ -17,6 +18,7 @@ float fNoise(vec2 p) {
 
 export function facadeMaterial({ vertexColors = true, side = THREE.DoubleSide, key = 'default', meta = true } = {}) {
   const mat = new THREE.MeshStandardMaterial({ vertexColors, side, roughness: 0.9, metalness: 0.0 });
+  usePBRSet(mat, 'tile', ['map']);
   mat.onBeforeCompile = shader => {
     shader.vertexShader = 'varying vec3 vWPos;\nvarying vec3 vWNormal;\nvarying vec3 vMeta;\n' +
       (meta ? 'attribute vec3 aMeta;\n' : '') + shader.vertexShader.replace(
@@ -42,6 +44,7 @@ export function facadeMaterial({ vertexColors = true, side = THREE.DoubleSide, k
       float grnd = (1.0 - smoothstep(baseY + 3.2, baseY + 3.55, y)) * step(baseY - 2.0, y);
       vec3 base = diffuseColor.rgb;
       vec3 wallCol = base;
+      wallCol *= mix(vec3(1.0), texture2D(map, vMapUv).rgb * 1.35, 0.45); // 瓷片贴图(世界坐标 4 m 瓷片 uv)
       // 外牆質感: 低對比雜訊 + 雨痕/髒污 + 二丁掛格線 / 暗紅磚錯縫
       float grain = (fNoise(vec2(u, y) * 4.7) - 0.5) * 0.10 + (fNoise(vec2(u, y) * 19.0) - 0.5) * 0.05;
       float streak = (fNoise(vec2(u * 1.6, y * 0.22) + 3.1) - 0.5) * 0.11 + (fNoise(vec2(u * 0.55, y * 0.05 + 7.7)) - 0.5) * 0.12;
@@ -122,6 +125,7 @@ export function facadeMaterial({ vertexColors = true, side = THREE.DoubleSide, k
 
 export function greenMaterial() {
   const mat = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.95, metalness: 0.0 });
+  usePBRSet(mat, 'grass');
   mat.onBeforeCompile = shader => {
     shader.vertexShader = 'varying vec3 vWPos;\n' + shader.vertexShader
       .replace('#include <beginnormal_vertex>', '#include <beginnormal_vertex>\n  objectNormal = vec3(0.0, 1.0, 0.0);') // 平面綠地/鋪面一律朝上:避免三角切面法線不一造成塊狀明暗

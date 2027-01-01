@@ -108,12 +108,38 @@ const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.1, 90
 const renderer = new THREE.WebGLRenderer({ antialias: true, logarithmicDepthBuffer: true }); // 1 m 到 900 km 的深度範圍
 renderer.setSize(innerWidth, innerHeight);
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 setMaxAnisotropy(renderer.capabilities.getMaxAnisotropy()); // 路面/磚面貼圖最大各向異性過濾
 document.body.appendChild(renderer.domElement);
-scene.add(new THREE.HemisphereLight(0xffffff, 0x556b2f, 0.9));
-const sun = new THREE.DirectionalLight(0xfff2d0, 1.1);
+// 程序化晴空環境貼圖(PMREM):天頂藍→地平線暖白漸層,供 PBR 環境反射
+{
+  const cv = document.createElement('canvas'); cv.width = 1024; cv.height = 512;
+  const ctx = cv.getContext('2d');
+  const grad = ctx.createLinearGradient(0, 0, 0, 512);
+  grad.addColorStop(0.0, '#2a6fd0'); grad.addColorStop(0.45, '#7db8e8');
+  grad.addColorStop(0.52, '#cfe8f5'); grad.addColorStop(0.56, '#e8dcc0'); grad.addColorStop(1.0, '#8a7a5e');
+  ctx.fillStyle = grad; ctx.fillRect(0, 0, 1024, 512);
+  const skyTex = new THREE.CanvasTexture(cv);
+  skyTex.mapping = THREE.EquirectangularReflectionMapping;
+  skyTex.colorSpace = THREE.SRGBColorSpace;
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  scene.environment = pmrem.fromEquirectangular(skyTex).texture;
+  pmrem.dispose();
+}
+scene.add(new THREE.HemisphereLight(0xffffff, 0x556b2f, 0.55));
+const sun = new THREE.DirectionalLight(0xfff2d0, 1.6);
 sun.position.set(100, 240, -160); // 從北側偏東照下,出發朝南時建物正面受光
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.left = -45; sun.shadow.camera.right = 45;
+sun.shadow.camera.top = 45; sun.shadow.camera.bottom = -45;
+sun.shadow.camera.near = 1; sun.shadow.camera.far = 400;
+sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.3;
 scene.add(sun);
+scene.add(sun.target);
 
 // ---------- 地標 ----------
 const GEO = {
@@ -217,6 +243,7 @@ bike.add(pedals[0], pedals[1]);
 // 騎士(第一人稱時隱藏):安全帽、車衣、短褲、四肢;踩踏由曲柄角度做兩段腿 IK
 const rider = new THREE.Group();
 bike.add(rider);
+bike.traverse(o => { if (o.isMesh) o.castShadow = true; });
 const skinMat = new THREE.MeshStandardMaterial({ color: 0xd9a27a });
 const shirtMat = new THREE.MeshStandardMaterial({ color: 0x2e6fb3 });
 const pantsMat = new THREE.MeshStandardMaterial({ color: 0x2b3140 });
@@ -377,6 +404,21 @@ let waterTime = 0, tripM = 0, crankAngle = 0;
 // 騎乘平滑:高度/俯仰/側傾與第三人稱相機都以 dt 指數低通,避免跨路面/人行道/綠地接縫時抖動
 let dampY = null, dampPitch = 0, dampRoll = 0, camDistS = tpDist, snapCam = true;
 const _camT = new THREE.Vector3();
+// 太陽陰影攝影機:每幀跟隨玩家,並對齊世界空間 texel 步距(90 m / 2048 ≈ 0.044 m)防陰影閃爍
+const SUN_DIR = new THREE.Vector3(100, 240, -160).normalize();
+const SUN_RIGHT = new THREE.Vector3().crossVectors(SUN_DIR, new THREE.Vector3(0, 1, 0)).normalize();
+const SUN_UP = new THREE.Vector3().crossVectors(SUN_RIGHT, SUN_DIR);
+const _sunTarget = new THREE.Vector3(), _sunPos = new THREE.Vector3();
+function followSunShadow() {
+  const texel = 90 / 2048;
+  const offR = px * SUN_RIGHT.x + pz * SUN_RIGHT.z;
+  const offU = px * SUN_UP.x + pz * SUN_UP.z;
+  _sunTarget.set(px, 0, pz)
+    .addScaledVector(SUN_RIGHT, Math.round(offR / texel) * texel - offR)
+    .addScaledVector(SUN_UP, Math.round(offU / texel) * texel - offU);
+  sun.target.position.copy(_sunTarget);
+  sun.position.copy(_sunTarget).addScaledVector(SUN_DIR, 150);
+}
 
 function animate() {
   requestAnimationFrame(animate);
@@ -387,6 +429,7 @@ function animate() {
   if (waterMesh) W.animateWater(waterMesh, waterTime);
   tickWater(waterTime);
   updateSectors(px, pz); // 動態街廓:1.3 km 內排隊載入/2.9 km 外卸載
+  followSunShadow();
   
   const mapOpen = bigMap.isOpen();
   const fwd = !mapOpen && (keys.KeyW || keys.ArrowUp) ? 1 : 0;

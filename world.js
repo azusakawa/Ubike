@@ -73,10 +73,10 @@ function inUrban(lon, lat) {
 
 // 全島 OSM 地覆柵格(mapdata/landcover.bin, tools/bake-landcover.js):與地形網格同範圍、row-major 由南到北
 let lcGrid = null, lcW = 0, lcH = 0, lcNames = null;
-// 地覆色盤(sRGB);farmland/urban 由 n 噪聲混色
+// 地覆色盤(sRGB);farmland/urban 由 n 噪聲混色;色調與 district.js 的草地/森林/都市鋪面對齊,消除街廓邊界色塊落差
 const LC_RGB = {
-  forest: [0.16, 0.35, 0.17], scrub: [0.36, 0.42, 0.25], grass: [0.43, 0.54, 0.28],
-  park: [0.28, 0.47, 0.23], sports: [0.35, 0.55, 0.28], cemetery: [0.43, 0.47, 0.39],
+  forest: [0.20, 0.40, 0.18], scrub: [0.36, 0.42, 0.25], grass: [0.44, 0.54, 0.28],
+  park: [0.34, 0.52, 0.26], sports: [0.36, 0.54, 0.30], cemetery: [0.43, 0.47, 0.39],
   military: [0.34, 0.42, 0.25], rock: [0.50, 0.47, 0.42], sand: [0.72, 0.67, 0.52],
   wetland: [0.28, 0.40, 0.33], water: [0.10, 0.27, 0.40],
 };
@@ -251,7 +251,7 @@ function baseTerrainColor(m) {
 // 真實 OSM 地覆 → 地形色;高海拔漸淡回依海拔的山帶色,陡坡混向裸岩
 function landcoverColor(cls, m, n, slope) {
   let c;
-  if (cls === 'urban') { const v = 0.54 + 0.10 * n; c = [v + 0.015, v + 0.015, v]; }
+  if (cls === 'urban') { const v = 0.60 + 0.08 * n; c = [v + 0.015, v + 0.015, v]; }
   else if (cls === 'farmland') {
     const p = n > 0.5 ? LANDCOVER.paddy : LANDCOVER.field, f = 0.88 + 0.2 * n;
     c = [p[0] * f, p[1] * f, p[2] * f];
@@ -364,6 +364,7 @@ export function buildTerrain(scene, segX = 768, segY = 1536) {
   geo.computeVertexNormals();
   const mesh = new THREE.Mesh(geo, terrainMaterial());
   mesh.name = 'terrain';
+  mesh.receiveShadow = true;
   scene.add(mesh);
   return mesh;
 }
@@ -565,6 +566,7 @@ export function buildLakes(scene) {
     for (const c of contour) { x0 = Math.min(x0, c.x); x1 = Math.max(x1, c.x); z0 = Math.min(z0, c.y); z1 = Math.max(z1, c.y); B.pos.push(c.x, y, c.y); }
     for (const f of faces) B.idx.push(f[0], f[1], f[2]);
     const mesh = finishMesh(B, 'lake_' + (li++), scene, { ...WATER_SPEC, color: 0x3a86bd, transparent: true, opacity: 0.9 });
+    if (mesh) mesh.receiveShadow = true;
     // 只有外框落在單一街廓內的湖才與街廓水池互斥;跨街廓大湖保留全域面(街廓水池鋪在其上)
     if (mesh && x1 - x0 < SECTOR_W && z1 - z0 < SECTOR_W) regGlobalPiece(globalLakePieces, sectorKeyOf((x0 + x1) / 2, (z0 + z1) / 2), mesh);
   }
@@ -633,7 +635,7 @@ export function buildRoads(scene) {
     }
     for (const [key, ent] of mats) {
       const mesh = finishMesh(ent.B, 'roads_' + cls + '_' + key, scene, { material: ent.mat });
-      if (mesh) { regGlobalPiece(globalRoadPieces, key, mesh); out.push(mesh); }
+      if (mesh) { mesh.castShadow = true; mesh.receiveShadow = true; regGlobalPiece(globalRoadPieces, key, mesh); out.push(mesh); }
     }
   }
   return out;

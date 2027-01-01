@@ -328,7 +328,7 @@ async function runSector(rec, allowNet) {
     if (rec.dist > UNLOAD_R || !scene) { if (fromNet) idbPut(rec.key, data); sectors.delete(rec.key); return; }
     rec.state = 'building';
     const owner = 'sector_' + rec.key;
-    const { group, stats } = buildDistrict(scene, owner, data);
+    const { group, stats } = buildDistrict(scene, owner, data, { detail: rec.dist < 250 }); // Ring 0(250 m 內)用實體 3D 建築模組
     rec.group = group; rec.owner = owner; rec.stats = stats; rec.state = 'ready'; rec.tries = 0; rec.lastErr = null;
     W.setSectorGlobalVisible(rec.key, true); // 街廓接管後隱藏全域粗略公路/湖面(單一真相來源)
     if (fromNet) idbPut(rec.key, data);

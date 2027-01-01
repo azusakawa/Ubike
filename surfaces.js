@@ -2,7 +2,8 @@
 import * as THREE from 'three';
 import { GLSL_NOISE } from './facade.js';
 
-// ---------- 程序化貼圖(Albedo + Normal + Roughness;無外部圖片) ----------
+// ---------- 統一貼圖管理器:程序化 PBR 集合 fallback + textures/<name>/<name>_<channel>.png 自動接上 ----------
+// 集合介面:{ map, normalMap, roughnessMap, aoMap };所有貼圖 RepeatWrapping + 最大各向異性
 const waterUniforms = new Set();
 let maxAniso = 8;
 const anisoTex = [];
@@ -21,51 +22,167 @@ function canvasTexture(size, draw, srgb) {
   return tex;
 }
 const hash2d = (x, y) => { const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453; return s - Math.floor(s); };
-// 柏油:4 m×4 m 瓷片,骨料顆粒噪點
-function asphaltMaps() {
-  const S = 256;
-  const al = canvasTexture(S, (ctx) => {
-    ctx.fillStyle = '#3a3b3e'; ctx.fillRect(0, 0, S, S);
-    const img = ctx.getImageData(0, 0, S, S), d = img.data;
-    for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
-      const n = hash2d(x, y) * 2 - 1, o = (y * S + x) * 4;
-      d[o] = 58 + n * 14; d[o + 1] = 59 + n * 13; d[o + 2] = 62 + n * 13; d[o + 3] = 255;
-    }
-    ctx.putImageData(img, 0, 0);
-    for (let i = 0; i < 900; i++) { // 亮骨料
-      ctx.fillStyle = `rgba(190,192,198,${0.25 + hash2d(i, 1) * 0.4})`;
-      ctx.fillRect(hash2d(i, 2) * S, hash2d(i, 3) * S, 1.6, 1.6);
-    }
-  }, true);
-  return { map: al };
+function normalFromHeight(hCv, strength = 1) {
+  const S = hCv.width, hctx = hCv.getContext('2d');
+  const hd = hctx.getImageData(0, 0, S, S).data;
+  const out = new Uint8ClampedArray(S * S * 4);
+  const H = (x, y) => hd[(((y + S) % S) * S + ((x + S) % S)) * 4];
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const gx = ((H(x + 1, y - 1) + 2 * H(x + 1, y) + H(x + 1, y + 1)) - (H(x - 1, y - 1) + 2 * H(x - 1, y) + H(x - 1, y + 1))) * strength;
+    const gy = ((H(x - 1, y + 1) + 2 * H(x, y + 1) + H(x + 1, y + 1)) - (H(x - 1, y - 1) + 2 * H(x, y - 1) + H(x + 1, y - 1))) * strength;
+    const inv = 1 / Math.hypot(gx, gy, 1);
+    const o = (y * S + x) * 4;
+    out[o] = Math.round(128 + gx * inv * 127); out[o + 1] = Math.round(128 - gy * inv * 127); out[o + 2] = 255; out[o + 3] = 255;
+  }
+  const cv = document.createElement('canvas'); cv.width = cv.height = S;
+  cv.getContext('2d').putImageData(new ImageData(out, S, S), 0, 0);
+  return cv;
 }
-// 紅/灰磚交錯:1 m×1 m 瓷片,磚 0.24×0.115 m、錯縫
-function brickMaps() {
-  const S = 256, pxM = S; // 1 m = 256 px
-  const bw = 0.24 * pxM, bh = 0.115 * pxM, mortar = Math.max(2, 0.008 * pxM);
-  const drawBrick = (ctx, x, y, w, h, tint) => {
-    ctx.fillStyle = tint; ctx.fillRect(x, y, w, h);
-    for (let i = 0; i < 24; i++) { ctx.fillStyle = `rgba(${hash2d(i + x, y) > 0.5 ? '255,255,255' : '0,0,0'},${0.05 + hash2d(i, x) * 0.08})`; ctx.fillRect(x + hash2d(i, y + 1) * w, y + hash2d(i, x + 2) * h, 1.4, 1.4); }
-  };
-  const al = canvasTexture(S, ctx => {
-    ctx.fillStyle = '#6b6259'; ctx.fillRect(0, 0, S, S); // 磨石子
-    let row = 0;
-    for (let y = 0; y < S; y += bh, row++) {
-      const off = (row % 2) * bw / 2;
-      for (let x = -bw; x < S + bw; x += bw) {
-        const bx = x + off, by = y;
-        if (bx + bw < 0 || by + bh < 0 || bx > S || by > S) continue;
-        const th = hash2d(Math.round(bx), Math.round(by));
-        const tint = th < 0.36 ? `rgb(${150 + th * 60 | 0},${64 + th * 30 | 0},${50 + th * 20 | 0})` : `rgb(${142 + th * 30 | 0},${138 + th * 30 | 0},${132 + th * 30 | 0})`;
-        drawBrick(ctx, bx + mortar / 2, by + mortar / 2, bw - mortar, bh - mortar, tint);
+function drawRough(ctx, S, base, seed) {
+  ctx.fillStyle = `rgb(${base * 255 | 0},${base * 255 | 0},${base * 255 | 0})`; ctx.fillRect(0, 0, S, S);
+  for (let i = 0; i < 800; i++) {
+    const v = Math.max(0, Math.min(255, (base + (hash2d(i, seed) * 2 - 1) * 0.08) * 255 | 0));
+    ctx.fillStyle = `rgb(${v},${v},${v})`;
+    ctx.fillRect(hash2d(i, seed + 1) * S, hash2d(i, seed + 2) * S, 2, 2);
+  }
+}
+function drawAO(ctx, S, seed) {
+  ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, S, S);
+  for (let i = 0; i < 60; i++) { // 宏觀暗斑(接觸暗化/斑塊)
+    const r = 20 + hash2d(i, seed) * 60, a = 0.10 + hash2d(i, seed + 1) * 0.12;
+    const g = ctx.createRadialGradient(hash2d(i, seed + 2) * S, hash2d(i, seed + 3) * S, 0, hash2d(i, seed + 2) * S, hash2d(i, seed + 3) * S, r);
+    g.addColorStop(0, `rgba(60,60,60,${a})`); g.addColorStop(1, 'rgba(60,60,60,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(hash2d(i, seed + 2) * S, hash2d(i, seed + 3) * S, r, 0, 6.283); ctx.fill();
+  }
+}
+function makePBRSet(name, drawAlbedo, drawHeight, roughBase) {
+  const S = 512;
+  const al = canvasTexture(S, drawAlbedo, true);
+  const hCv = document.createElement('canvas'); hCv.width = hCv.height = S;
+  drawHeight(hCv.getContext('2d'), S);
+  const nm = canvasTexture(S, ctx => ctx.drawImage(normalFromHeight(hCv), 0, 0), false);
+  const rg = canvasTexture(S, ctx => drawRough(ctx, S, roughBase, 11), false);
+  const ao = canvasTexture(S, ctx => drawAO(ctx, S, 23), false);
+  return { name, map: al, normalMap: nm, roughnessMap: rg, aoMap: ao, materials: new Set() };
+}
+const pbrCache = new Map();
+const PBR_GENS = {
+  asphalt: () => makePBRSet('asphalt',
+    ctx => { // 晴天柏油:#4a4e54~#5e6268,骨料顆粒
+      ctx.fillStyle = '#4d5157'; ctx.fillRect(0, 0, 512, 512);
+      const img = ctx.getImageData(0, 0, 512, 512), d = img.data;
+      for (let y = 0; y < 512; y++) for (let x = 0; x < 512; x++) {
+        const n = hash2d(x, y) * 2 - 1, o = (y * 512 + x) * 4;
+        d[o] = 77 + n * 16; d[o + 1] = 81 + n * 15; d[o + 2] = 87 + n * 15; d[o + 3] = 255;
       }
-    }
-  }, true);
-  return { map: al };
+      ctx.putImageData(img, 0, 0);
+      for (let i = 0; i < 1200; i++) { ctx.fillStyle = `rgba(190,192,198,${0.2 + hash2d(i, 1) * 0.4})`; ctx.fillRect(hash2d(i, 2) * 512, hash2d(i, 3) * 512, 1.6, 1.6); }
+    },
+    ctx => { ctx.fillStyle = '#808080'; ctx.fillRect(0, 0, 512, 512);
+      const img = ctx.getImageData(0, 0, 512, 512), d = img.data;
+      for (let y = 0; y < 512; y++) for (let x = 0; x < 512; x++) { const v = 128 + (hash2d(x, y) * 2 - 1) * 40, o = (y * 512 + x) * 4; d[o] = d[o + 1] = d[o + 2] = v; d[o + 3] = 255; }
+      ctx.putImageData(img, 0, 0); }, 0.92),
+  brick: () => makePBRSet('brick',
+    ctx => { const S = 512, pxM = S, bw = 0.24 * pxM, bh = 0.115 * pxM, mortar = Math.max(2, 0.008 * pxM);
+      ctx.fillStyle = '#6b6259'; ctx.fillRect(0, 0, S, S);
+      let row = 0;
+      for (let y = 0; y < S; y += bh, row++) {
+        const off = (row % 2) * bw / 2;
+        for (let x = -bw; x < S + bw; x += bw) {
+          const bx = x + off;
+          if (bx + bw < 0 || bx > S || y + bh < 0 || y > S) continue;
+          const th = hash2d(Math.round(bx), Math.round(y));
+          ctx.fillStyle = th < 0.36 ? `rgb(${150 + th * 60 | 0},${64 + th * 30 | 0},${50 + th * 20 | 0})` : `rgb(${142 + th * 30 | 0},${138 + th * 30 | 0},${132 + th * 30 | 0})`;
+          ctx.fillRect(bx + mortar / 2, y + mortar / 2, bw - mortar, bh - mortar);
+        }
+      } },
+    ctx => { const S = 512, pxM = S, bw = 0.24 * pxM, bh = 0.115 * pxM, mortar = Math.max(2, 0.008 * pxM);
+      ctx.fillStyle = '#464646'; ctx.fillRect(0, 0, S, S);
+      let row = 0;
+      for (let y = 0; y < S; y += bh, row++) {
+        const off = (row % 2) * bw / 2;
+        for (let x = -bw; x < S + bw; x += bw) {
+          const bx = x + off;
+          if (bx + bw < 0 || bx > S || y + bh < 0 || y > S) continue;
+          const v = 190 + hash2d(bx, y) * 40 | 0;
+          ctx.fillStyle = `rgb(${v},${v},${v})`; ctx.fillRect(bx + mortar / 2, y + mortar / 2, bw - mortar, bh - mortar);
+        }
+      } }, 0.88),
+  gravel: () => makePBRSet('gravel',
+    ctx => { ctx.fillStyle = '#8a7a5e'; ctx.fillRect(0, 0, 512, 512);
+      const img = ctx.getImageData(0, 0, 512, 512), d = img.data;
+      for (let y = 0; y < 512; y++) for (let x = 0; x < 512; x++) {
+        const n = hash2d(x, y) * 2 - 1, o = (y * 512 + x) * 4;
+        d[o] = 138 + n * 22; d[o + 1] = 122 + n * 20; d[o + 2] = 94 + n * 16; d[o + 3] = 255;
+      }
+      ctx.putImageData(img, 0, 0);
+      for (let i = 0; i < 1500; i++) { ctx.fillStyle = `rgba(${hash2d(i, 1) > 0.5 ? '200,190,170' : '110,95,75'},${0.3 + hash2d(i, 2) * 0.4})`; ctx.fillRect(hash2d(i, 3) * 512, hash2d(i, 4) * 512, 2, 2); }
+    },
+    ctx => { ctx.fillStyle = '#808080'; ctx.fillRect(0, 0, 512, 512);
+      const img = ctx.getImageData(0, 0, 512, 512), d = img.data;
+      for (let y = 0; y < 512; y++) for (let x = 0; x < 512; x++) { const v = 128 + (hash2d(x, y) * 2 - 1) * 45, o = (y * 512 + x) * 4; d[o] = d[o + 1] = d[o + 2] = v; d[o + 3] = 255; }
+      ctx.putImageData(img, 0, 0); }, 0.95),
+  grass: () => makePBRSet('grass',
+    ctx => { ctx.fillStyle = '#4a7a34'; ctx.fillRect(0, 0, 512, 512);
+      const img = ctx.getImageData(0, 0, 512, 512), d = img.data;
+      for (let y = 0; y < 512; y++) for (let x = 0; x < 512; x++) {
+        const n = hash2d(x, y) * 2 - 1, o = (y * 512 + x) * 4;
+        d[o] = 74 + n * 14; d[o + 1] = 122 + n * 18; d[o + 2] = 52 + n * 12; d[o + 3] = 255;
+      }
+      ctx.putImageData(img, 0, 0);
+      for (let i = 0; i < 60; i++) { ctx.fillStyle = `rgba(150,140,80,${0.08 + hash2d(i, 1) * 0.1})`; ctx.beginPath(); ctx.arc(hash2d(i, 2) * 512, hash2d(i, 3) * 512, 15 + hash2d(i, 4) * 40, 0, 6.283); ctx.fill(); }
+    },
+    ctx => { ctx.fillStyle = '#808080'; ctx.fillRect(0, 0, 512, 512);
+      const img = ctx.getImageData(0, 0, 512, 512), d = img.data;
+      for (let y = 0; y < 512; y++) for (let x = 0; x < 512; x++) { const v = 128 + (hash2d(x, y) * 2 - 1) * 35, o = (y * 512 + x) * 4; d[o] = d[o + 1] = d[o + 2] = v; d[o + 3] = 255; }
+      ctx.putImageData(img, 0, 0); }, 0.95),
+  tile: () => makePBRSet('tile',
+    ctx => { ctx.fillStyle = '#b8b2a6'; ctx.fillRect(0, 0, 512, 512);
+      const tw = 0.23 * 512 / 4, th = 0.075 * 512 / 4; // 瓷片 0.23×0.075 m,4 m 瓷片
+      for (let y = 0; y < 512; y += th) for (let x = 0; x < 512; x += tw) {
+        ctx.fillStyle = `rgb(${170 + hash2d(x, y) * 20 | 0},${164 + hash2d(x, y) * 18 | 0},${156 + hash2d(x, y) * 16 | 0})`;
+        ctx.fillRect(x + 1, y + 1, tw - 2, th - 2);
+      } },
+    ctx => { ctx.fillStyle = '#5a5a5a'; ctx.fillRect(0, 0, 512, 512);
+      const tw = 0.23 * 512 / 4, th = 0.075 * 512 / 4;
+      for (let y = 0; y < 512; y += th) for (let x = 0; x < 512; x += tw) { ctx.fillStyle = '#c8c8c8'; ctx.fillRect(x + 1, y + 1, tw - 2, th - 2); } }, 0.85),
+  concrete: () => makePBRSet('concrete',
+    ctx => { ctx.fillStyle = '#9a958c'; ctx.fillRect(0, 0, 512, 512);
+      const img = ctx.getImageData(0, 0, 512, 512), d = img.data;
+      for (let y = 0; y < 512; y++) for (let x = 0; x < 512; x++) {
+        const n = hash2d(x, y) * 2 - 1, o = (y * 512 + x) * 4;
+        d[o] = 154 + n * 10; d[o + 1] = 149 + n * 10; d[o + 2] = 140 + n * 9; d[o + 3] = 255;
+      }
+      ctx.putImageData(img, 0, 0);
+      ctx.strokeStyle = 'rgba(90,85,78,0.5)'; ctx.lineWidth = 2;
+      for (let i = 0; i < 4; i++) { ctx.beginPath(); ctx.moveTo(0, i * 128); ctx.lineTo(512, i * 128); ctx.stroke(); }
+    },
+    ctx => { ctx.fillStyle = '#808080'; ctx.fillRect(0, 0, 512, 512);
+      const img = ctx.getImageData(0, 0, 512, 512), d = img.data;
+      for (let y = 0; y < 512; y++) for (let x = 0; x < 512; x++) { const v = 128 + (hash2d(x, y) * 2 - 1) * 20, o = (y * 512 + x) * 4; d[o] = d[o + 1] = d[o + 2] = v; d[o + 3] = 255; }
+      ctx.putImageData(img, 0, 0); }, 0.9),
+};
+function pbrSet(name) {
+  if (!pbrCache.has(name)) pbrCache.set(name, PBR_GENS[name]());
+  return pbrCache.get(name);
 }
-let asphaltMapsCache = null, brickMapsCache = null;
-const getAsphaltMaps = () => asphaltMapsCache || (asphaltMapsCache = asphaltMaps());
-const getBrickMaps = () => brickMapsCache || (brickMapsCache = brickMaps());
+// 將材質接上某 PBR 集合(先程序化,之後 textures/ 有圖片時自動換上)
+export function usePBRSet(mat, name, channels = ['map', 'normalMap', 'roughnessMap', 'aoMap']) {
+  const set = pbrSet(name);
+  for (const ch of channels) if (set[ch]) mat[ch] = set[ch];
+  set.materials.add(mat);
+  const tl = new THREE.TextureLoader();
+  for (const ch of channels) {
+    tl.load(`textures/${name}/${name}_${ch === 'map' ? 'albedo' : ch === 'normalMap' ? 'normal' : ch === 'roughnessMap' ? 'rough' : 'ao'}.png`, t => {
+      t.wrapS = t.wrapT = THREE.RepeatWrapping;
+      t.colorSpace = ch === 'map' ? THREE.SRGBColorSpace : THREE.LinearSRGBColorSpace;
+      t.anisotropy = maxAniso;
+      anisoTex.push(t);
+      for (const m of set.materials) { m[ch] = t; m.needsUpdate = true; }
+    });
+  }
+  return mat;
+}
 export function tickWater(t) { for (const u of waterUniforms) u.value = t; }
 
 // 片段共用:全域 roughness/metalness/世界法線 + 標準 PBR 管線掛鉤
@@ -103,8 +220,8 @@ function hookPBR(shader, body, fragDecl = '', pre = '') {
 
 // ---------- 柏油路面(aLat: 正規化橫向位置 ±1,非車道面 999;細節由 4 m 瓷片貼圖提供) ----------
 export function roadMaterial() {
-  const m = getAsphaltMaps();
-  const mat = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.92, metalness: 0.0, map: m.map });
+  const mat = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.92, metalness: 0.0 });
+  usePBRSet(mat, 'asphalt');
   mat.onBeforeCompile = shader => {
     vertWorld(shader, 'attribute float aLat;\nvarying float vLat;\n', 'vLat = aLat;');
     hookPBR(shader, `{
@@ -157,6 +274,10 @@ export function roadMaterial() {
         float h0 = fNoise(q * 7.0);
         vec2 grad = vec2(fNoise((q + dq.xy) * 7.0) - h0, fNoise((q + dq.yx) * 7.0) - h0) * 1.2 * nearF * (1.0 - 0.5 * track) * (1.0 - disc);
         grad += normalize(mrel + 1e-4) * (disc * 1.1 - rim * 0.4);
+        // 掠角天光反射(柏油略有菲涅爾高光)
+        vec3 vd = normalize(cameraPosition - vWPos);
+        float fres = pow(1.0 - clamp(dot(vd, _wn), 0.0, 1.0), 3.0);
+        c += vec3(0.045, 0.055, 0.065) * fres * topF;
         gRough = mix(0.93, rgh, topF);
         gMetal = met * topF;
         gWorldN = normalize(_wn + vec3(-grad.x, 0.0, -grad.y) * topF);
@@ -170,8 +291,8 @@ export function roadMaterial() {
 
 // ---------- 人行道(紅/灰磚交錯 + 導盲磚帶,aLat = 距路緣公尺;磚紋由 1 m 瓷片貼圖提供) ----------
 export function walkMaterial() {
-  const m = getBrickMaps();
-  const mat = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.88, metalness: 0.0, map: m.map });
+  const mat = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.88, metalness: 0.0 });
+  usePBRSet(mat, 'brick');
   mat.onBeforeCompile = shader => {
     vertWorld(shader, 'attribute float aLat;\nvarying float vLat;\n', 'vLat = aLat;');
     hookPBR(shader, `{
@@ -203,6 +324,7 @@ export function walkMaterial() {
 // ---------- 公園步道(紅土/石材/木屑) ----------
 export function pathMaterial() {
   const mat = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.94, metalness: 0.0 });
+  usePBRSet(mat, 'gravel');
   mat.onBeforeCompile = shader => {
     vertWorld(shader);
     hookPBR(shader, `{
