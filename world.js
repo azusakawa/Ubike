@@ -71,6 +71,38 @@ function inUrban(lon, lat) {
   return false;
 }
 
+// 全島 OSM 地覆柵格(mapdata/landcover.bin, tools/bake-landcover.js):與地形網格同範圍、row-major 由南到北
+let lcGrid = null, lcW = 0, lcH = 0, lcNames = null;
+// 地覆色盤(sRGB);farmland/urban 由 n 噪聲混色
+const LC_RGB = {
+  forest: [0.16, 0.35, 0.17], scrub: [0.36, 0.42, 0.25], grass: [0.43, 0.54, 0.28],
+  park: [0.28, 0.47, 0.23], sports: [0.35, 0.55, 0.28], cemetery: [0.43, 0.47, 0.39],
+  military: [0.34, 0.42, 0.25], rock: [0.50, 0.47, 0.42], sand: [0.72, 0.67, 0.52],
+  wetland: [0.28, 0.40, 0.33], water: [0.10, 0.27, 0.40],
+};
+async function loadLandcover() {
+  try {
+    const resp = await fetch('mapdata/landcover.bin');
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    if (buf.length < 10 || buf[0] !== 0x4c || buf[1] !== 0x4b || buf[2] !== 0x43 || buf[3] !== 0x31) throw new Error('bad header');
+    const dv = new DataView(buf.buffer, buf.byteOffset);
+    const w = dv.getUint16(4, true), h = dv.getUint16(6, true), nl = dv.getUint16(8, true);
+    const names = new TextDecoder().decode(buf.subarray(10, 10 + nl)).split(',');
+    const out = new Uint8Array(w * h);
+    let i = 10 + nl, o = 0;
+    while (i < buf.length) {
+      const v = buf[i++]; let n = 0, sh = 0, b;
+      do { b = buf[i++]; n |= (b & 127) << sh; sh += 7; } while (b & 128);
+      out.fill(v, o, o + n); o += n;
+    }
+    if (o !== w * h) throw new Error('RLE size ' + o + ' != ' + w * h);
+    lcW = w; lcH = h; lcNames = names; lcGrid = out;
+    console.log('OSM landcover: ' + w + '×' + h + ', classes=' + (names.length - 1));
+  } catch (e) {
+    console.warn('OSM landcover unavailable, terrain keeps procedural cover:', e.message);
+  }
+}
 export async function loadMapData() {
   try {
     const resp = await fetch('mapdata/osm.json');
@@ -88,6 +120,7 @@ export async function loadMapData() {
   } catch (e) {
     console.warn('urban mask unavailable, terrain keeps rural tints:', e.message);
   }
+  await loadLandcover();
   buildUrbanIndex();
   const r = mapData.roads || {};
   console.log('OSM map data: ' + mapData.rivers.length + ' river ways, ' + mapData.lakes.length + ' lakes, ' +
@@ -215,6 +248,33 @@ function baseTerrainColor(m) {
   return [0.93, 0.94, 0.97];                     // 雪線以上
 }
 
+// 真實 OSM 地覆 → 地形色;高海拔漸淡回依海拔的山帶色,陡坡混向裸岩
+function landcoverColor(cls, m, n, slope) {
+  let c;
+  if (cls === 'urban') { const v = 0.54 + 0.10 * n; c = [v + 0.015, v + 0.015, v]; }
+  else if (cls === 'farmland') {
+    const p = n > 0.5 ? LANDCOVER.paddy : LANDCOVER.field, f = 0.88 + 0.2 * n;
+    c = [p[0] * f, p[1] * f, p[2] * f];
+  } else if (cls === 'water') c = [0.10 + 0.02 * n, 0.27 + 0.03 * n, 0.42 + 0.03 * n];
+  else {
+    const b = LC_RGB[cls] || LANDCOVER.grass, f = 0.86 + 0.28 * n;
+    c = [b[0] * f, b[1] * f, b[2] * f];
+  }
+  if (cls === 'water') return c;
+  const hi = Math.max(0, Math.min(0.85, (m - 1900) / 1500));
+  if (hi > 0) {
+    const bc = baseTerrainColor(m);
+    c = [c[0] + (bc[0] - c[0]) * hi, c[1] + (bc[1] - c[1]) * hi, c[2] + (bc[2] - c[2]) * hi];
+  }
+  // 陡坡混裸岩僅限中高海拔;低海拔森林/農地陡坡仍為植被(如太魯閣峽谷崖壁長滿林木)
+  if (cls !== 'sand' && m > 900) {
+    const rockMix = Math.max(0, Math.min(1, (slope - 0.55) / 0.6)) * (m > 1500 ? 0.6 : 0.35);
+    const rock = m > 900 ? [0.47, 0.45, 0.41] : [0.32, 0.38, 0.28];
+    c = [c[0] + (rock[0] - c[0]) * rockMix, c[1] + (rock[1] - c[1]) * rockMix, c[2] + (rock[2] - c[2]) * rockMix];
+  }
+  return c;
+}
+
 export function buildTerrain(scene, segX = 768, segY = 1536) {
   const { lonW, lonE, latN, latS } = BOUNDS;
   const rl = lonE - lonW, rt = latN - latS, cw = rl / segX, ch = rt / segY;
@@ -271,10 +331,12 @@ export function buildTerrain(scene, segX = 768, segY = 1536) {
         const hx1 = TG[iy * RX + Math.min(segX, ix + 1)], hx0 = TG[iy * RX + Math.max(0, ix - 1)];
         const hy1 = TG[Math.min(segY, iy + 1) * RX + ix], hy0 = TG[Math.max(0, iy - 1) * RX + ix];
         const slope = Math.atan(Math.hypot((hx1 - hx0) / (2 * cellLonM * cosLat), (hy1 - hy0) / (2 * cellLatM)));
-        // 地覆: 城鎮(OSM place 圓盤,海拔 <500 m)=水泥鋪面;其餘低海拔=稻田/旱田/草原,中海拔=森林/草原,高海拔=灌叢/枯黃
+        // 地覆:優先用全島真實 OSM 地覆柵格;缺資料處才退回海拔/坡度/位置噪聲與 place 圓盤都市色
         const n = fbm(lon * 6.0, lat * 6.0, 4);
-        const urb = m < 500 && inUrban(lon, lat);
-        if (urb) {
+        const cls = lcGrid ? lcNames[lcGrid[Math.min(lcH - 1, Math.floor(iy / segY * lcH)) * lcW + Math.min(lcW - 1, Math.floor(ix / segX * lcW))]] : '';
+        if (cls && cls !== 'none') {
+          c = landcoverColor(cls, m, n, slope);
+        } else if (m < 500 && inUrban(lon, lat)) {
           const v = 0.54 + 0.10 * n; // 水泥灰,帶低頻明暗變化
           c = [v + 0.015, v + 0.015, v];
         } else {

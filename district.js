@@ -769,14 +769,13 @@ function addTrees(ctx, data) {
     if (inBuilding(ctx, x, z, 0.5) || nlscRoofAt(x, z) > 0 || onOrNearRoad(ctx, x, z, 0.3) || inWater(ctx, x, z)) continue;
     makeTree(ctx, x, z, 0.8 + hash(seed * 1.9) * 0.45, seed++);
   }
-  // 公園/花園內依真實邊界散布(避開建築、道路含人行道、水池與起點 18 m)
-  const SPACING = 14;
+  // 公園/花園內依真實邊界散布(避開建築、道路含人行道、水池與起點 18 m);森林以較疏間距長出較大樹冠
   for (let pi = 0; pi < ctx.parks.length; pi++) {
-    const pr = ctx.parks[pi].ring, b = ctx.parks[pi];
+    const pr = ctx.parks[pi].ring, b = ctx.parks[pi], SPACING = b.wild ? 24 : 14, skip = b.wild ? 0.32 : 0.18;
     for (let gx = Math.floor(b.x0 / SPACING); gx <= Math.floor(b.x1 / SPACING); gx++) {
       for (let gz = Math.floor(b.z0 / SPACING); gz <= Math.floor(b.z1 / SPACING); gz++) {
         const h = hash(gx * 127.1 + gz * 311.7 + pi * 17.3 + 3.1);
-        if (h < 0.18) continue;
+        if (h < skip) continue;
         const x = (gx + 0.2 + hash(gx * 3.1 + gz * 7.7 + pi) * 0.6) * SPACING;
         const z = (gz + 0.2 + hash(gx * 5.3 + gz * 2.9 + pi) * 0.6) * SPACING;
         if (x < b.x0 || x > b.x1 || z < b.z0 || z > b.z1) continue;
@@ -785,7 +784,7 @@ function addTrees(ctx, data) {
         if (inWater(ctx, x, z)) continue;
         if (inBuilding(ctx, x, z, 0.8) || nlscRoofAt(x, z) > 0) continue;
         if (onOrNearRoad(ctx, x, z, 2.2)) continue;
-        const s = 0.85 + hash(gx * 9.1 + gz * 4.3 + pi) * 0.5;
+        const s = (b.wild ? 1.0 : 0.85) + hash(gx * 9.1 + gz * 4.3 + pi) * 0.5;
         makeTree(ctx, x, z, s, 90000 + gx * 131 + gz * 17 + pi);
       }
     }
@@ -1098,12 +1097,13 @@ export function buildDistrict(scene, owner, data) {
       const col = lin(green ? (AREA_COLORS[kind] || AREA_COLORS.grass) : CONCRETE);
       const lift = (green ? 0.118 : 0.102) + hash(ring[0][0] * 0.021 + ring[0][1] * 0.017) * 0.006;
       addArea(ctx.green, ring, col, lift);
-      if (green) addEdgeBorder(ctx.green, ringArea(ring) < 0 ? ring.slice().reverse() : ring, 0.15, lift + 0.012, C_EDGE);
+      // 公園/花園/草地等整齊綠地加水泥緣石;森林與農地為自然地表,不加緣石
+      if (green && kind !== 'forest' && kind !== 'farmland') addEdgeBorder(ctx.green, ringArea(ring) < 0 ? ring.slice().reverse() : ring, 0.15, lift + 0.012, C_EDGE);
       addSurfRing(owner, ring, lift);
-      if (kind === 'park' || kind === 'garden') {
+      if (kind === 'park' || kind === 'garden' || kind === 'forest') {
         let x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9;
         for (const p of ring) { x0 = Math.min(x0, p[0]); x1 = Math.max(x1, p[0]); z0 = Math.min(z0, p[1]); z1 = Math.max(z1, p[1]); }
-        ctx.parks.push({ ring, x0, x1, z0, z1 });
+        ctx.parks.push({ ring, x0, x1, z0, z1, wild: kind === 'forest' });
       }
     }
     ctx.st.areas++;
