@@ -9,7 +9,7 @@ import { roadMaterial, walkMaterial, pathMaterial, waterMaterial, foliageMateria
 import { addSurfSeg, addSurfRing, addObstaclePoly, addObstacleCircle, addCrown, nlscRoofAt, groundAt } from './local.js';
 
 // 與 tools/bake-sectors.js 及 sectors.js 執行期解析器保持同步
-export const ROAD_CLASSES = ['primary', 'secondary', 'tertiary', 'residential', 'unclassified', 'service', 'living_street', 'pedestrian', 'footway', 'cycleway', 'path', 'steps', 'track'];
+export const ROAD_CLASSES = ['motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'residential', 'unclassified', 'service', 'living_street', 'pedestrian', 'footway', 'cycleway', 'path', 'steps', 'track'];
 export const AREA_KINDS = ['park', 'garden', 'grass', 'playground', 'pitch', 'water', 'urban', 'forest', 'farmland'];
 export const WALK_W = 2.5;
 const WALK_LIFT = 0.15;
@@ -40,8 +40,8 @@ const C_MARK = lin([0.93, 0.93, 0.91]), C_YELLOW = lin([0.93, 0.80, 0.30]);
 const C_SOFFIT = lin([0.74, 0.72, 0.69]);
 const C_EDGE = lin([0.78, 0.77, 0.74]); // 綠地與人行道交界的水泥緣石
 const SIGN_COLS = [[0.62, 0.24, 0.20], [0.20, 0.36, 0.56], [0.20, 0.48, 0.32], [0.72, 0.55, 0.24], [0.85, 0.82, 0.74], [0.36, 0.28, 0.50], [0.28, 0.30, 0.33]];
-const CLASS_LIFT = [0.10, 0.08, 0.06, 0.04, 0.02, 0.0]; // primary..service 疊放次序(差距 > 同級偏差,路口重疊不會 Z-fighting)
-const PAVED_MAX = 5;
+const CLASS_LIFT = [0.14, 0.13, 0.12, 0.10, 0.08, 0.06, 0.04, 0.02]; // motorway..service 疊放次序(差距 > 同級偏差,路口重疊不會 Z-fighting)
+const PAVED_MAX = 7;
 const WALK_STEP = 3; // 有人行道的道路沿線每 3 m 一站,讓路口處的人行道切口精確
 
 // ---------- 共用材質/幾何(跨街廓共用,卸載時只釋放各街廓自己的幾何) ----------
@@ -49,33 +49,35 @@ const MAT = {
   road: roadMaterial(),
   walk: walkMaterial(),
   path: pathMaterial(),
-  mark: new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }),
+  mark: new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.55, metalness: 0.0, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }),
   green: greenMaterial(),
-  prop: new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }),
-  water: waterMaterial({ color: 0x2f6fa8, polygonOffset: true }),
+  prop: new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.85, metalness: 0.0 }),
+  water: waterMaterial({ color: 0x2f6fa8 }),
   facade: facadeMaterial({ vertexColors: true, side: THREE.DoubleSide, key: 'district' }),
 };
 const FX = (() => {
   const unit = new THREE.BoxGeometry(1, 1, 1), cyl = new THREE.CylinderGeometry(0.5, 0.5, 1, 10);
   const trunkGeo = new THREE.CylinderGeometry(0.14, 0.24, 4.4, 6); trunkGeo.translate(0, 2.2, 0);
-  const crownGeo = new THREE.IcosahedronGeometry(1, 2);
+  const crownGeo = new THREE.IcosahedronGeometry(1, 3); // 細分樹冠:避免近景多面體球體感
   const pa = crownGeo.attributes.position;
   for (let i = 0; i < pa.count; i++) {
     const x = pa.getX(i), y = pa.getY(i), z = pa.getZ(i);
-    const k = 1 + 0.12 * Math.sin(x * 5.1 + y * 3.7) * Math.cos(z * 4.3 + y * 2.9);
-    pa.setXYZ(i, x * k, y * k, z * k);
+    // 多瓣起伏(主瓣 + 兩側小瓣)與底部收平,近景呈自然樹冠輪廓
+    const lobe = 1 + 0.16 * Math.sin(x * 4.1 + y * 3.3) * Math.cos(z * 3.7 + y * 2.5) + 0.10 * Math.sin(x * 9.3 + z * 7.1 + 1.7);
+    const yy = y < -0.35 ? -0.35 + (y + 0.35) * 0.35 : y;
+    pa.setXYZ(i, x * lobe, yy * lobe, z * lobe);
   }
   crownGeo.computeVertexNormals();
-  const L = (c, o) => new THREE.MeshLambertMaterial({ color: c, ...(o || {}) });
+  const L = (c, o) => new THREE.MeshStandardMaterial({ color: c, roughness: 0.85, metalness: 0.0, ...(o || {}) });
   return {
     unit, cyl, trunkGeo, crownGeo,
     trunk: L(0x5a4632), crown: foliageMaterial(),
-    mWood: L(0x8a5a33), mIron: L(0x3a3f44), mPole: L(0x50565c), mLamp: L(0xfff0c0, { emissive: 0x665522 }),
+    mWood: L(0x8a5a33), mIron: L(0x3a3f44), mPole: L(0x50565c), mLamp: L(0xfff0c0, { emissive: 0x665522, roughness: 0.35 }),
     mGreen: L(0x2f5d3a), mStone: L(0x9a958c), mYellow: L(0xf2a900),
-    mPoiWater: new THREE.MeshPhongMaterial({ color: 0x3a86bd, shininess: 80, specular: 0x557799 }),
+    mPoiWater: new THREE.MeshStandardMaterial({ color: 0x3a86bd, roughness: 0.12, metalness: 0.0 }),
     // 屋頂水塔/冷氣、號誌燈、招牌
-    mTank: new THREE.MeshPhongMaterial({ color: 0xc6ccd2, shininess: 95, specular: 0x99aabb }),
-    mAC: L(0xb7b8b2), mSteel: L(0x7d838a),
+    mTank: new THREE.MeshStandardMaterial({ color: 0xc6ccd2, roughness: 0.3, metalness: 0.25 }),
+    mAC: L(0xb7b8b2), mSteel: L(0x7d838a, { metalness: 0.6, roughness: 0.45 }),
     mSignal: L(0x1d2125), mOff: L(0x14171a),
     mRed: L(0xff3b30, { emissive: 0xe0241a }), mAmber: L(0xffb300, { emissive: 0xb87a00 }), mGreen: L(0x2fe060, { emissive: 0x0e8a30 }),
     mSignGreen: L(0x1f7a4d), mSignWhite: L(0xf2f4f2),
@@ -85,7 +87,7 @@ const FX = (() => {
 })();
 
 // ---------- 幾何小工具 ----------
-function makeBuilder(meta, lat) { return { pos: [], col: [], idx: [], meta: meta ? [] : null, lat: lat ? [] : null }; }
+function makeBuilder(meta, lat) { return { pos: [], col: [], idx: [], meta: meta ? [] : null, lat: lat ? [] : null, uv: lat ? [] : null }; }
 function vert(B, x, y, z, c, m) {
   B.pos.push(x, y, z); B.col.push(c[0], c[1], c[2]);
   if (B.meta) { if (m) B.meta.push(m[0], m[1], m[2]); else B.meta.push(0, 0, 0); }
@@ -99,6 +101,7 @@ function buildMesh(B, name, material) {
   geo.setAttribute('color', new THREE.Float32BufferAttribute(B.col, 3));
   if (B.meta) geo.setAttribute('aMeta', new THREE.Float32BufferAttribute(B.meta, 3));
   if (B.lat) geo.setAttribute('aLat', new THREE.Float32BufferAttribute(B.lat, 1));
+  if (B.uv) geo.setAttribute('uv', new THREE.Float32BufferAttribute(B.uv, 2));
   geo.setIndex(new THREE.BufferAttribute(new Uint32Array(B.idx), 1));
   geo.computeVertexNormals();
   const mesh = new THREE.Mesh(geo, material);
@@ -189,15 +192,19 @@ function stations(pts) {
   return st;
 }
 // 沿線雙側各一頂點的面帶(每面帶獨立頂點 → 路緣/人行道轉折保持銳利法線)
-function strip2(B, st, offA, yA, colA, offB, yB, colB, latA, latB) {
+// uvA/uvB:各頂點的 v 值(標量或逐站陣列);u 由沿線累積距離 / tile 決定,供貼圖材質使用
+function strip2(B, st, offA, yA, colA, offB, yB, colB, latA, latB, uvA, uvB, tile = 4) {
   const n = st.length, base = B.pos.length / 3;
   const ar = Array.isArray;
-  const oa = ar(offA), ob = ar(offB), la = ar(latA), lb = ar(latB);
+  const oa = ar(offA), ob = ar(offB), la = ar(latA), lb = ar(latB), ua = ar(uvA), ub = ar(uvB);
+  const cum = [0];
+  for (let i = 1; i < n; i++) cum.push(cum[i - 1] + Math.hypot(st[i].x - st[i - 1].x, st[i].z - st[i - 1].z));
   for (let i = 0; i < n; i++) {
     const s = st[i], o1 = oa ? offA[i] : offA, o2 = ob ? offB[i] : offB;
     const a = vert(B, s.x + s.ox * o1, s.h + yA, s.z + s.oz * o1, colA);
     const b = vert(B, s.x + s.ox * o2, s.h + yB, s.z + s.oz * o2, colB);
     if (B.lat) { B.lat[a] = (la ? latA[i] : latA) ?? 999; B.lat[b] = (lb ? latB[i] : latB) ?? 999; }
+    if (B.uv) { B.uv.push(cum[i] / tile, ua ? uvA[i] : (uvA ?? 0)); B.uv.push(cum[i] / tile, ub ? uvB[i] : (uvB ?? 0)); }
   }
   for (let i = 0; i < n - 1; i++) {
     const a = base + i * 2, b = a + 2;
@@ -254,17 +261,17 @@ function walkRuns(ctx, st, width, ri) {
 }
 function addPavedRibbon(B, WK, st, width, lift, hasWalk, top, side, runs) {
   const hw0 = width / 2, hw = hw0 + WALK_W;
-  strip2(B, st, hw0, lift, side, hw0, lift - 0.7, side);
-  strip2(B, st, hw0, lift, top, -hw0, lift, top, 1, -1);
-  strip2(B, st, -hw0, lift, side, -hw0, lift - 0.7, side);
+  strip2(B, st, hw0, lift, side, hw0, lift - 0.7, side, 999, 999, 1, 1);
+  strip2(B, st, hw0, lift, top, -hw0, lift, top, 1, -1, 1, 0);
+  strip2(B, st, -hw0, lift, side, -hw0, lift - 0.7, side, 999, 999, 0, 0);
   if (!hasWalk) return;
   for (const sgn of [1, -1]) {
     const W = runs.wid[sgn], o = sgn;
     for (const [i0, i1] of runs.runs[sgn]) {
       const sub = st.slice(i0, i1 + 1), ws = W.slice(i0, i1 + 1), out = ws.map(w => (hw0 + w) * o);
-      strip2(B, sub, out, lift + WALK_LIFT, C_SKIRT, out, lift - 0.65, C_SKIRT);
-      strip2(WK, sub, out, lift + WALK_LIFT, C_WALK, hw0 * o, lift + WALK_LIFT, C_WALK, ws, 0);
-      strip2(B, sub, hw0 * o, lift + WALK_LIFT, C_CURB, hw0 * o, lift, C_CURB);
+      strip2(B, sub, out, lift + WALK_LIFT, C_SKIRT, out, lift - 0.65, C_SKIRT, 999, 999, ws, ws);
+      strip2(WK, sub, out, lift + WALK_LIFT, C_WALK, hw0 * o, lift + WALK_LIFT, C_WALK, ws, 0, ws, 0, 1);
+      strip2(B, sub, hw0 * o, lift + WALK_LIFT, C_CURB, hw0 * o, lift, C_CURB, 999, 999, 0, 0);
     }
   }
 }
@@ -401,7 +408,7 @@ function addMarkings(ctx, rds) {
     const yY = (x, z) => yBase(x, z) + 0.022; // 黃線最低
     const yW = (x, z) => yBase(x, z) + 0.036;
     for (const [a, b] of pieces) {
-      if (r.code <= 2 && r.width >= 7) {
+      if (r.code <= 4 && r.width >= 7) {
         // 中央雙黃實線:止於路口 R 之外
         for (const off of [0.11, -0.11]) {
           const l = subPolyline(offsetLine(pts, off), cum, a, b);
@@ -855,7 +862,7 @@ function addSignalsAndLamps(ctx, rds, addBoxF, addCylF, addDiscF) {
   for (const r of rds) {
     if (!r.paved || r.width < 7) continue;
     const pts = r.pts, n = pts.length, cum = polyCum(pts), total = cum[cum.length - 1];
-    if (r.code <= 4) for (const end of [0, 1]) {
+    if (r.code <= 5) for (const end of [0, 1]) {
       const p = end ? pts[n - 1] : pts[0], q = end ? pts[n - 2] : pts[1];
       let tx = p[0] - q[0], tz = p[1] - q[1]; const L = Math.hypot(tx, tz) || 1; tx /= L; tz /= L;
       const list = cellList(ctx.roadGrid, p[0], p[1]);
@@ -1068,8 +1075,8 @@ export function buildDistrict(scene, owner, data) {
         if (any) ctx.st.walks++;
       }
     } else {
-      const top = code === 8 ? lin([0.62, 0.38, 0.29]) : (code === 6 || code === 7) ? lin([0.74, 0.68, 0.55])
-        : code === 9 ? lin([0.52, 0.47, 0.41]) : code === 11 ? lin([0.42, 0.37, 0.30]) : lin([0.66, 0.60, 0.48]);
+      const top = code === 10 ? lin([0.62, 0.38, 0.29]) : (code === 8 || code === 9) ? lin([0.74, 0.68, 0.55])
+        : code === 11 ? lin([0.52, 0.47, 0.41]) : code === 13 ? lin([0.42, 0.37, 0.30]) : lin([0.66, 0.60, 0.48]);
       addFootRibbon(ctx.path, st, width, lift, top, [top[0] * 0.65, top[1] * 0.65, top[2] * 0.62]);
       addSurfSeg(owner, pts, width / 2, lift);
     }

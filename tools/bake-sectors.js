@@ -18,8 +18,8 @@ const ENDPOINTS = [
 ];
 
 // road class codes (keep in sync with district.js ROAD_CLASSES)
-const ROAD_CLASSES = ['primary', 'secondary', 'tertiary', 'residential', 'unclassified', 'service', 'living_street', 'pedestrian', 'footway', 'cycleway', 'path', 'steps', 'track'];
-const ROAD_DEFAULT_W = [22, 16, 12, 8, 7, 4.5, 5, 6, 2.5, 2.5, 2.2, 2, 3.5];
+const ROAD_CLASSES = ['motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'residential', 'unclassified', 'service', 'living_street', 'pedestrian', 'footway', 'cycleway', 'path', 'steps', 'track'];
+const ROAD_DEFAULT_W = [36, 24, 22, 16, 12, 8, 7, 4.5, 5, 6, 2.5, 2.5, 2.2, 2, 3.5];
 // area kinds (keep in sync with district.js AREA_KINDS)
 const AREA_KINDS = ['park', 'garden', 'grass', 'playground', 'pitch', 'water', 'urban', 'forest', 'farmland'];
 
@@ -105,7 +105,7 @@ function roadWidth(code, t) {
   let w = parseLen(t.width);
   if (!(w >= 1.5 && w <= 60)) {
     const lanes = parseInt(t.lanes, 10);
-    w = lanes > 0 && code <= 5 ? lanes * 3.4 + 2 : ROAD_DEFAULT_W[code];
+    w = lanes > 0 && code <= 7 ? lanes * 3.4 + 2 : ROAD_DEFAULT_W[code];
   }
   return Math.round(Math.max(1.5, Math.min(60, w)) * 10) / 10;
 }
@@ -175,7 +175,7 @@ function polyCentroid(ring) {
 
 function sectorQuery(south, west, north, east) {
   const BB = `${south},${west},${north},${east}`;
-  return `[out:json][timeout:90];(way["building"](${BB});relation["building"](${BB});way["highway"~"^(primary|secondary|tertiary|residential|unclassified|service|living_street|pedestrian|footway|cycleway|path|steps|track)$"](${BB});way["leisure"~"^(park|garden|grass|playground|pitch)$"](${BB});relation["leisure"~"^(park|garden)$"](${BB});way["natural"~"^(water|wood|scrub)$"](${BB});relation["natural"="water"](${BB});way["landuse"~"^(residential|commercial|industrial|retail|construction|grass|meadow|forest|farmland|farmyard|orchard|allotments|vineyard|recreation_ground|village_green)$"](${BB});node["natural"="tree"](${BB});node["amenity"~"^(bench|waste_basket|drinking_water|bicycle_rental|fountain)$"](${BB});node["highway"="street_lamp"](${BB}););out geom;`;
+  return `[out:json][timeout:90];(way["building"](${BB});relation["building"](${BB});way["highway"~"^(motorway|trunk|primary|secondary|tertiary|residential|unclassified|service|living_street|pedestrian|footway|cycleway|path|steps|track)$"](${BB});way["leisure"~"^(park|garden|grass|playground|pitch)$"](${BB});relation["leisure"~"^(park|garden)$"](${BB});way["natural"~"^(water|wood|scrub)$"](${BB});relation["natural"="water"](${BB});way["landuse"~"^(residential|commercial|industrial|retail|construction|grass|meadow|forest|farmland|farmyard|orchard|allotments|vineyard|recreation_ground|village_green)$"](${BB});node["natural"="tree"](${BB});node["amenity"~"^(bench|waste_basket|drinking_water|bicycle_rental|fountain)$"](${BB});node["highway"="street_lamp"](${BB}););out geom;`;
 }
 async function fetchOverpass(ql) {
   let lastErr;

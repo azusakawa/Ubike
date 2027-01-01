@@ -1,4 +1,4 @@
-// facade.js — 程序化立面: 窗框+玻璃漸層+窗台、外牆磁磚/水泥雜訊、一樓店面、玻璃帷幕、草地噪點
+﻿// facade.js — 程序化立面: 窗框+玻璃漸層+窗台、外牆磁磚/水泥雜訊、一樓店面、玻璃帷幕、草地噪點
 import * as THREE from 'three';
 
 export const GLSL_NOISE = `
@@ -16,7 +16,7 @@ float fNoise(vec2 p) {
 `;
 
 export function facadeMaterial({ vertexColors = true, side = THREE.DoubleSide, key = 'default', meta = true } = {}) {
-  const mat = new THREE.MeshLambertMaterial({ vertexColors, side });
+  const mat = new THREE.MeshStandardMaterial({ vertexColors, side, roughness: 0.9, metalness: 0.0 });
   mat.onBeforeCompile = shader => {
     shader.vertexShader = 'varying vec3 vWPos;\nvarying vec3 vWNormal;\nvarying vec3 vMeta;\n' +
       (meta ? 'attribute vec3 aMeta;\n' : '') + shader.vertexShader.replace(
@@ -26,7 +26,7 @@ export function facadeMaterial({ vertexColors = true, side = THREE.DoubleSide, k
   vWNormal = normalize(mat3(modelMatrix) * objectNormal);
   vMeta = ${meta ? 'aMeta' : 'vec3(-100000.0, 0.0, 0.0)'};`
       );
-    shader.fragmentShader = 'varying vec3 vWPos;\nvarying vec3 vWNormal;\nvarying vec3 vMeta;\n' + GLSL_NOISE +
+    shader.fragmentShader = 'varying vec3 vWPos;\nvarying vec3 vWNormal;\nvarying vec3 vMeta;\nfloat facadeRough = 0.9;\nfloat facadeMetal = 0.0;\n' + GLSL_NOISE +
       shader.fragmentShader.replace(
         '#include <color_fragment>',
         `#include <color_fragment>
@@ -101,20 +101,27 @@ export function facadeMaterial({ vertexColors = true, side = THREE.DoubleSide, k
       vec3 officeCol = mix(vec3(0.06, 0.07, 0.08), oGlass, opane);
       officeCol = mix(officeCol, officeCol * 1.35 + vec3(0.03, 0.025, 0.015), grnd * 0.55);
       diffuseColor.rgb = mix(regular, officeCol, step(3.5, style));
+      // 玻璃區低粗糙度、牆面高粗糙度(玻璃帷幕整片為玻璃)
+      float glassMask = max(glass * (1.0 - blind), opane * step(3.5, style));
+      facadeRough = mix(0.92, 0.16, glassMask);
+      facadeMetal = mix(0.0, 0.25, glassMask);
     } else {
       // 屋頂: 瀝青防水層/水泥粉刷的日曬斑駁
       vec2 rq = mod(vWPos.xz, 512.0);
       diffuseColor.rgb *= 1.02 + 0.10 * fNoise(rq * 0.35) + 0.04 * (fNoise(rq * 1.7) - 0.5);
+      facadeRough = 0.95; facadeMetal = 0.0;
     }
   }`
-      );
+      )
+      .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n    roughnessFactor = facadeRough;')
+      .replace('#include <metalnessmap_fragment>', '#include <metalnessmap_fragment>\n    metalnessFactor = facadeMetal;');
   };
-  mat.customProgramCacheKey = () => 'facade-v4-' + key;
+  mat.customProgramCacheKey = () => 'facade-pbr-v1-' + key;
   return mat;
 }
 
 export function greenMaterial() {
-  const mat = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 });
+  const mat = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.95, metalness: 0.0 });
   mat.onBeforeCompile = shader => {
     shader.vertexShader = 'varying vec3 vWPos;\n' + shader.vertexShader
       .replace('#include <beginnormal_vertex>', '#include <beginnormal_vertex>\n  objectNormal = vec3(0.0, 1.0, 0.0);') // 平面綠地/鋪面一律朝上:避免三角切面法線不一造成塊狀明暗
@@ -123,7 +130,7 @@ export function greenMaterial() {
       `#include <begin_vertex>
   vWPos = (modelMatrix * vec4(position, 1.0)).xyz;`
       );
-    shader.fragmentShader = 'varying vec3 vWPos;\n' + GLSL_NOISE + shader.fragmentShader.replace(
+    shader.fragmentShader = 'varying vec3 vWPos;\nfloat greenRough = 0.95;\n' + GLSL_NOISE + shader.fragmentShader.replace(
       '#include <color_fragment>',
       `#include <color_fragment>
   {
@@ -140,13 +147,14 @@ export function greenMaterial() {
       diffuseColor.rgb *= 1.0 + (n - 0.5) * 0.30 * grassy * midF;
       diffuseColor.rgb += vec3(0.035, 0.05, 0.012) * smoothstep(0.78, 0.96, sp) * grassy * nearF;
       diffuseColor.rgb *= 1.0 - 0.15 * smoothstep(0.72, 0.95, fHash(floor(q * 30.0) + 7.7)) * grassy * nearF;
-      // 枯黃斑塊
+      // 乾黃斑塊
       float dry = smoothstep(0.60, 0.82, fNoise(q * 0.045 + 13.0)) * grassy * midF;
       diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.24, 1.07, 0.72), dry * 0.45);
+      greenRough = 0.95 + 0.1 * (fNoise(q * 0.3) - 0.5) * 2.0;
     }
   }`
-    );
+    ).replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n    roughnessFactor = greenRough;');
   };
-  mat.customProgramCacheKey = () => 'green-v4';
+  mat.customProgramCacheKey = () => 'green-pbr-v1';
   return mat;
 }

@@ -16,8 +16,8 @@ const ENDPOINTS = [
 ];
 
 // ---- 解析器常數(與 tools/bake-sectors.js 同步) ----
-const ROAD_CLASSES = ['primary', 'secondary', 'tertiary', 'residential', 'unclassified', 'service', 'living_street', 'pedestrian', 'footway', 'cycleway', 'path', 'steps', 'track'];
-const ROAD_DEFAULT_W = [22, 16, 12, 8, 7, 4.5, 5, 6, 2.5, 2.5, 2.2, 2, 3.5];
+const ROAD_CLASSES = ['motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'residential', 'unclassified', 'service', 'living_street', 'pedestrian', 'footway', 'cycleway', 'path', 'steps', 'track'];
+const ROAD_DEFAULT_W = [36, 24, 22, 16, 12, 8, 7, 4.5, 5, 6, 2.5, 2.5, 2.2, 2, 3.5];
 const AREA_KINDS = ['park', 'garden', 'grass', 'playground', 'pitch', 'water', 'urban', 'forest', 'farmland'];
 if (RUNTIME_RC.join() !== ROAD_CLASSES.join() || RUNTIME_AK.join() !== AREA_KINDS.join()) console.warn('sector parser constants out of sync with district.js');
 
@@ -136,7 +136,7 @@ function roadWidth(code, t) {
   let w = parseLen(t.width);
   if (!(w >= 1.5 && w <= 60)) {
     const lanes = parseInt(t.lanes, 10);
-    w = lanes > 0 && code <= 5 ? lanes * 3.4 + 2 : ROAD_DEFAULT_W[code];
+    w = lanes > 0 && code <= 7 ? lanes * 3.4 + 2 : ROAD_DEFAULT_W[code];
   }
   return Math.round(Math.max(1.5, Math.min(60, w)) * 10) / 10;
 }
@@ -204,7 +204,7 @@ function polyCentroid(ring) {
 }
 function sectorQuery(south, west, north, east) {
   const BB = `${south},${west},${north},${east}`;
-  return `[out:json][timeout:90];(way["building"](${BB});relation["building"](${BB});way["highway"~"^(primary|secondary|tertiary|residential|unclassified|service|living_street|pedestrian|footway|cycleway|path|steps|track)$"](${BB});way["leisure"~"^(park|garden|grass|playground|pitch)$"](${BB});relation["leisure"~"^(park|garden)$"](${BB});way["natural"~"^(water|wood|scrub)$"](${BB});relation["natural"="water"](${BB});way["landuse"~"^(residential|commercial|industrial|retail|construction|grass|meadow|forest|farmland|farmyard|orchard|allotments|vineyard|recreation_ground|village_green)$"](${BB});node["natural"="tree"](${BB});node["amenity"~"^(bench|waste_basket|drinking_water|bicycle_rental|fountain)$"](${BB});node["highway"="street_lamp"](${BB}););out geom;`;
+  return `[out:json][timeout:90];(way["building"](${BB});relation["building"](${BB});way["highway"~"^(motorway|trunk|primary|secondary|tertiary|residential|unclassified|service|living_street|pedestrian|footway|cycleway|path|steps|track)$"](${BB});way["leisure"~"^(park|garden|grass|playground|pitch)$"](${BB});relation["leisure"~"^(park|garden)$"](${BB});way["natural"~"^(water|wood|scrub)$"](${BB});relation["natural"="water"](${BB});way["landuse"~"^(residential|commercial|industrial|retail|construction|grass|meadow|forest|farmland|farmyard|orchard|allotments|vineyard|recreation_ground|village_green)$"](${BB});node["natural"="tree"](${BB});node["amenity"~"^(bench|waste_basket|drinking_water|bicycle_rental|fountain)$"](${BB});node["highway"="street_lamp"](${BB}););out geom;`;
 }
 function processSector(raw, ix, iz) {
   const x0 = ix * SECTOR, z0 = iz * SECTOR, x1 = x0 + SECTOR, z1 = z0 + SECTOR;
@@ -330,6 +330,7 @@ async function runSector(rec, allowNet) {
     const owner = 'sector_' + rec.key;
     const { group, stats } = buildDistrict(scene, owner, data);
     rec.group = group; rec.owner = owner; rec.stats = stats; rec.state = 'ready'; rec.tries = 0; rec.lastErr = null;
+    W.setSectorGlobalVisible(rec.key, true); // 街廓接管後隱藏全域粗略公路/湖面(單一真相來源)
     if (fromNet) idbPut(rec.key, data);
     console.log(`sector ${rec.key}: bld ${stats.buildings} (nlsc-overlap skipped ${stats.skippedNlsc}, arcade ${stats.arcades}) roads ${stats.roads} (sidewalk ${stats.walks}) areas ${stats.areas} trees ${stats.trees} furniture ${stats.furniture}` + (fromNet ? ' [Overpass]' : ''));
   } catch (e) {
@@ -384,6 +385,7 @@ export function updateSectors(x, z) {
     if (rec.dist <= UNLOAD_R) continue;
     if (rec === busyRec) continue;
     if (rec.state === 'ready') {
+      W.setSectorGlobalVisible(rec.key, false); // 卸載前先顯示全域公路/湖面,避免空窗
       unregisterOwner(rec.owner);
       disposeDistrict(rec.group);
       sectors.delete(rec.key);

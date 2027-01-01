@@ -2,7 +2,70 @@
 import * as THREE from 'three';
 import { GLSL_NOISE } from './facade.js';
 
+// ---------- 程序化貼圖(Albedo + Normal + Roughness;無外部圖片) ----------
 const waterUniforms = new Set();
+let maxAniso = 8;
+const anisoTex = [];
+export function setMaxAnisotropy(n) {
+  maxAniso = Math.max(1, n || 8);
+  for (const t of anisoTex) { t.anisotropy = maxAniso; t.needsUpdate = true; }
+}
+function canvasTexture(size, draw, srgb) {
+  const cv = document.createElement('canvas'); cv.width = cv.height = size;
+  draw(cv.getContext('2d'), size);
+  const tex = new THREE.CanvasTexture(cv);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.LinearSRGBColorSpace;
+  tex.anisotropy = maxAniso;
+  anisoTex.push(tex);
+  return tex;
+}
+const hash2d = (x, y) => { const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453; return s - Math.floor(s); };
+// 柏油:4 m×4 m 瓷片,骨料顆粒噪點
+function asphaltMaps() {
+  const S = 256;
+  const al = canvasTexture(S, (ctx) => {
+    ctx.fillStyle = '#3a3b3e'; ctx.fillRect(0, 0, S, S);
+    const img = ctx.getImageData(0, 0, S, S), d = img.data;
+    for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+      const n = hash2d(x, y) * 2 - 1, o = (y * S + x) * 4;
+      d[o] = 58 + n * 14; d[o + 1] = 59 + n * 13; d[o + 2] = 62 + n * 13; d[o + 3] = 255;
+    }
+    ctx.putImageData(img, 0, 0);
+    for (let i = 0; i < 900; i++) { // 亮骨料
+      ctx.fillStyle = `rgba(190,192,198,${0.25 + hash2d(i, 1) * 0.4})`;
+      ctx.fillRect(hash2d(i, 2) * S, hash2d(i, 3) * S, 1.6, 1.6);
+    }
+  }, true);
+  return { map: al };
+}
+// 紅/灰磚交錯:1 m×1 m 瓷片,磚 0.24×0.115 m、錯縫
+function brickMaps() {
+  const S = 256, pxM = S; // 1 m = 256 px
+  const bw = 0.24 * pxM, bh = 0.115 * pxM, mortar = Math.max(2, 0.008 * pxM);
+  const drawBrick = (ctx, x, y, w, h, tint) => {
+    ctx.fillStyle = tint; ctx.fillRect(x, y, w, h);
+    for (let i = 0; i < 24; i++) { ctx.fillStyle = `rgba(${hash2d(i + x, y) > 0.5 ? '255,255,255' : '0,0,0'},${0.05 + hash2d(i, x) * 0.08})`; ctx.fillRect(x + hash2d(i, y + 1) * w, y + hash2d(i, x + 2) * h, 1.4, 1.4); }
+  };
+  const al = canvasTexture(S, ctx => {
+    ctx.fillStyle = '#6b6259'; ctx.fillRect(0, 0, S, S); // 磨石子
+    let row = 0;
+    for (let y = 0; y < S; y += bh, row++) {
+      const off = (row % 2) * bw / 2;
+      for (let x = -bw; x < S + bw; x += bw) {
+        const bx = x + off, by = y;
+        if (bx + bw < 0 || by + bh < 0 || bx > S || by > S) continue;
+        const th = hash2d(Math.round(bx), Math.round(by));
+        const tint = th < 0.36 ? `rgb(${150 + th * 60 | 0},${64 + th * 30 | 0},${50 + th * 20 | 0})` : `rgb(${142 + th * 30 | 0},${138 + th * 30 | 0},${132 + th * 30 | 0})`;
+        drawBrick(ctx, bx + mortar / 2, by + mortar / 2, bw - mortar, bh - mortar, tint);
+      }
+    }
+  }, true);
+  return { map: al };
+}
+let asphaltMapsCache = null, brickMapsCache = null;
+const getAsphaltMaps = () => asphaltMapsCache || (asphaltMapsCache = asphaltMaps());
+const getBrickMaps = () => brickMapsCache || (brickMapsCache = brickMaps());
 export function tickWater(t) { for (const u of waterUniforms) u.value = t; }
 
 // 片段共用:全域 roughness/metalness/世界法線 + 標準 PBR 管線掛鉤
@@ -38,9 +101,10 @@ function hookPBR(shader, body, fragDecl = '', pre = '') {
   normal = normalize(mat3(viewMatrix) * gWorldN) * faceDirection;`);
 }
 
-// ---------- 柏油路面(aLat: 正規化橫向位置 ±1,非車道面 999) ----------
+// ---------- 柏油路面(aLat: 正規化橫向位置 ±1,非車道面 999;細節由 4 m 瓷片貼圖提供) ----------
 export function roadMaterial() {
-  const mat = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.92, metalness: 0.0 });
+  const m = getAsphaltMaps();
+  const mat = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.92, metalness: 0.0, map: m.map });
   mat.onBeforeCompile = shader => {
     vertWorld(shader, 'attribute float aLat;\nvarying float vLat;\n', 'vLat = aLat;');
     hookPBR(shader, `{
@@ -68,12 +132,7 @@ export function roadMaterial() {
         c = mix(c, c * 0.82 + vec3(0.035, 0.03, 0.022), curbDirt * 0.55);
         float rgh = mix(0.93, 0.70, track);
         rgh = mix(rgh, 0.80, patchMask);
-        // 骨料顆粒與亮點
-        float grain = (fNoise(q * 21.0) - 0.5) * 0.26 + (fHash(floor(q * 26.0)) - 0.5) * 0.20;
-        c *= 1.0 + grain * nearF * (1.0 - 0.55 * track);
-        float ag = smoothstep(0.80, 0.96, fHash(floor(q * 15.0) + 2.7)) * nearF;
-        c += vec3(0.05, 0.05, 0.048) * ag;
-        // 裂縫
+        // 骨料顆粒與亮點由貼圖提供;此處只保留中尺度裂縫
         float cr = abs(fNoise(q * 0.21 + 11.7) - 0.5);
         float crack = (1.0 - smoothstep(0.0, 0.013, cr)) * smoothstep(0.5, 0.72, fNoise(q * 0.06 + 2.1)) * nearF * (1.0 - 0.7 * patchMask);
         c *= 1.0 - 0.42 * crack;
@@ -93,10 +152,10 @@ export function roadMaterial() {
         c *= 1.0 - 0.25 * (1.0 - smoothstep(0.36, 0.47, mdist)) * (1.0 - disc) * mh;
         rgh = mix(rgh, 0.30 + 0.22 * grid, disc);
         float met = mix(0.0, 0.92, disc);
-        // 凹凸:骨料顆粒梯度 + 人孔蓋凸起
+        // 凹凸:骨料顆粒梯度 + 人孔蓋凸起(細顆粒已由貼圖法線提供)
         vec2 dq = vec2(0.04, 0.0);
         float h0 = fNoise(q * 7.0);
-        vec2 grad = vec2(fNoise((q + dq.xy) * 7.0) - h0, fNoise((q + dq.yx) * 7.0) - h0) * 2.0 * nearF * (1.0 - 0.5 * track) * (1.0 - disc);
+        vec2 grad = vec2(fNoise((q + dq.xy) * 7.0) - h0, fNoise((q + dq.yx) * 7.0) - h0) * 1.2 * nearF * (1.0 - 0.5 * track) * (1.0 - disc);
         grad += normalize(mrel + 1e-4) * (disc * 1.1 - rim * 0.4);
         gRough = mix(0.93, rgh, topF);
         gMetal = met * topF;
@@ -105,22 +164,14 @@ export function roadMaterial() {
       }
     }`, 'varying float vLat;\n');
   };
-  mat.customProgramCacheKey = () => 'road-pbr-v2';
+  mat.customProgramCacheKey = () => 'road-pbr-v3';
   return mat;
 }
 
-// ---------- 人行道(紅/灰磚交錯 + 導盲磚帶,aLat = 距路緣公尺) ----------
-const WALK_HELP = `
-float wJoint(vec2 q) {
-  vec2 b = vec2(q.x / 0.24, q.y / 0.115);
-  b.x += 0.5 * mod(floor(b.y), 2.0);
-  vec2 bf = fract(b);
-  vec2 e = min(bf, 1.0 - bf);
-  return max(1.0 - smoothstep(0.025, 0.085, e.x), 1.0 - smoothstep(0.06, 0.19, e.y));
-}
-`;
+// ---------- 人行道(紅/灰磚交錯 + 導盲磚帶,aLat = 距路緣公尺;磚紋由 1 m 瓷片貼圖提供) ----------
 export function walkMaterial() {
-  const mat = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.88, metalness: 0.0 });
+  const m = getBrickMaps();
+  const mat = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.88, metalness: 0.0, map: m.map });
   mat.onBeforeCompile = shader => {
     vertWorld(shader, 'attribute float aLat;\nvarying float vLat;\n', 'vLat = aLat;');
     hookPBR(shader, `{
@@ -128,42 +179,24 @@ export function walkMaterial() {
       if (topF > 0.01) {
         vec2 q = mod(vWPos.xz, 512.0);
         float camD = length(vWPos - cameraPosition);
-        float nearF = 1.0 - smoothstep(20.0, 62.0, camD);
         float midF = 1.0 - smoothstep(120.0, 380.0, camD);
         float tact = smoothstep(0.50, 0.54, vLat) * (1.0 - smoothstep(0.86, 0.90, vLat));
-        vec2 b = vec2(q.x / 0.24, q.y / 0.115);
-        b.x += 0.5 * mod(floor(b.y), 2.0);
-        vec2 bid = floor(b);
-        float joint = wJoint(q);
-        float th = fHash(bid + 2.3);
-        vec3 brick = mix(vec3(0.36, 0.15, 0.11), vec3(0.40, 0.39, 0.36), step(0.36, th));
-        brick *= 0.84 + 0.30 * fHash(bid + 5.9);
-        vec3 c = mix(brick, diffuseColor.rgb * (0.94 + 0.12 * th), 0.22);
-        c *= 1.0 - 0.55 * joint * nearF;
-        // 污漬與泥土色差
+        vec3 c = diffuseColor.rgb;
+        // 污漬與泥土色差(大尺度;磚紋與接縫由貼圖提供)
         float stain = fNoise(q * 0.13 + 7.1) * 0.6 + fNoise(q * 0.45 + 1.9) * 0.4;
         c *= mix(0.86 + 0.26 * stain, 1.0, 1.0 - midF);
-        // 靠外緣牆腳泥沙
         c = mix(c, c * 0.78 + vec3(0.03, 0.026, 0.018), smoothstep(2.15, 2.5, vLat) * 0.5);
-        float grain = (fNoise(q * 26.0) - 0.5) * 0.16 + (fHash(floor(q * 40.0)) - 0.5) * 0.10;
-        c *= 1.0 + grain * nearF;
         // 導盲磚:黃色凸點
         float dotm = smoothstep(0.44, 0.26, length(fract(q / 0.075) - 0.5));
         vec3 tactC = vec3(0.62, 0.43, 0.08) * (0.86 + 0.30 * dotm);
         c = mix(c, tactC, tact);
-        float rgh = mix(mix(0.86, 0.96, joint), 0.70, tact);
-        vec2 dq = vec2(0.02, 0.0);
-        float j0 = joint;
-        vec2 grad = vec2(wJoint(q + dq.xy) - j0, wJoint(q + dq.yx) - j0) * 2.6 * nearF;
-        grad *= (1.0 - tact);
-        grad += vec2(fract(q / 0.075).x - 0.5, fract(q / 0.075).y - 0.5) * dotm * tact * 0.6;
+        float rgh = mix(0.88, 0.70, tact);
         gRough = mix(0.88, rgh, topF);
-        gWorldN = normalize(_wn + vec3(-grad.x, 0.0, -grad.y) * topF);
         diffuseColor.rgb = c;
       }
-    }`, 'varying float vLat;\n', WALK_HELP);
+    }`, 'varying float vLat;\n');
   };
-  mat.customProgramCacheKey = () => 'walk-pbr-v2';
+  mat.customProgramCacheKey = () => 'walk-pbr-v3';
   return mat;
 }
 
@@ -240,61 +273,67 @@ export function waterMaterial(opts = {}) {
   return mat;
 }
 
-// ---------- 地形(多尺度噪點混合) ----------
+// ---------- 地形(PBR:頂點色地覆 + 中近尺度噪點明暗 + 凹凸法線與粗糙度變化) ----------
 export function terrainMaterial() {
-  const mat = new THREE.MeshLambertMaterial({ vertexColors: true });
+  const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, metalness: 0.0 });
   mat.onBeforeCompile = shader => {
-    shader.vertexShader = 'varying vec3 vWPos;\nvarying vec3 vWNrm;\n' + shader.vertexShader.replace('#include <begin_vertex>',
-      `#include <begin_vertex>
-  vWPos = (modelMatrix * vec4(position, 1.0)).xyz;
-  vWNrm = normalize(mat3(modelMatrix) * objectNormal);`);
-    shader.fragmentShader = 'varying vec3 vWPos;\nvarying vec3 vWNrm;\n' + GLSL_NOISE + shader.fragmentShader.replace('#include <color_fragment>',
-      `#include <color_fragment>
-  {
-    vec2 q = mod(vWPos.xz, 16384.0);
-    float camD = length(vWPos - cameraPosition);
-    float nearF = 1.0 - smoothstep(220.0, 1300.0, camD);
-    float midF = 1.0 - smoothstep(2200.0, 8000.0, camD);
-    vec3 c = diffuseColor.rgb;
-    float veg = smoothstep(0.015, 0.07, c.g - max(c.r, c.b));
-    // 中尺度:田野/林相/都市地塊拼貼
-    float ptn = fNoise(q * 0.008) * 0.6 + fNoise(q * 0.026 + 3.7) * 0.4;
-    c *= 1.0 + (ptn - 0.5) * 0.32 * midF * (0.45 + 0.55 * veg);
-    // 近尺度:草地/樹冠斑駁 + 都市水泥細紋
-    float fine = fNoise(q * 0.16 + 9.1) * 0.6 + fNoise(q * 0.63 + 1.3) * 0.4;
-    c *= 1.0 + (fine - 0.5) * (0.30 * veg + 0.10 * (1.0 - veg)) * nearF;
-    float sp = (fHash(floor(q * 1.9)) - 0.5) * nearF;
-    c *= 1.0 + sp * 0.12 * veg;
-    diffuseColor.rgb = c;
-  }`);
+    vertWorld(shader);
+    hookPBR(shader, `{
+      vec2 q = mod(vWPos.xz, 16384.0);
+      float camD = length(vWPos - cameraPosition);
+      float nearF = 1.0 - smoothstep(220.0, 1300.0, camD);
+      float midF = 1.0 - smoothstep(2200.0, 8000.0, camD);
+      vec3 c = diffuseColor.rgb;
+      float veg = smoothstep(0.015, 0.07, c.g - max(c.r, c.b));
+      // 中尺度:田野/林相/都市地塊拼貼
+      float ptn = fNoise(q * 0.008) * 0.6 + fNoise(q * 0.026 + 3.7) * 0.4;
+      c *= 1.0 + (ptn - 0.5) * 0.32 * midF * (0.45 + 0.55 * veg);
+      // 近尺度:草地/樹冠斑駁 + 都市水泥細紋
+      float fine = fNoise(q * 0.16 + 9.1) * 0.6 + fNoise(q * 0.63 + 1.3) * 0.4;
+      c *= 1.0 + (fine - 0.5) * (0.30 * veg + 0.10 * (1.0 - veg)) * nearF;
+      float sp = (fHash(floor(q * 1.9)) - 0.5) * nearF;
+      c *= 1.0 + sp * 0.12 * veg;
+      // 凹凸:高度場梯度(近景才明顯)
+      vec2 dq = vec2(2.0, 0.0);
+      float h0 = fNoise(q * 0.16 + 9.1) * 0.6 + fNoise(q * 0.63 + 1.3) * 0.4;
+      vec2 grad = vec2(fNoise((q + dq.xy) * 0.16 + 9.1) * 0.6 + fNoise((q + dq.xy) * 0.63 + 1.3) * 0.4 - h0,
+                       fNoise((q + dq.yx) * 0.16 + 9.1) * 0.6 + fNoise((q + dq.yx) * 0.63 + 1.3) * 0.4 - h0) * 0.9 * nearF;
+      gWorldN = normalize(_wn + vec3(-grad.x, 0.0, -grad.y));
+      gRough = 0.95 + 0.1 * (fNoise(q * 0.3) - 0.5) * 2.0;
+      diffuseColor.rgb = c;
+    }`);
   };
-  mat.customProgramCacheKey = () => 'terrain-v2';
+  mat.customProgramCacheKey = () => 'terrain-pbr-v1';
   return mat;
 }
 
-// ---------- 樹冠(實例化多層葉簇 + 葉片斑駁) ----------
+// ---------- 樹冠(PBR:多層葉簇斑駁 + 葉片粗糙度變化) ----------
 export function foliageMaterial() {
-  const mat = new THREE.MeshLambertMaterial({ flatShading: true, side: THREE.DoubleSide });
+  const mat = new THREE.MeshStandardMaterial({ flatShading: true, side: THREE.DoubleSide, roughness: 0.85, metalness: 0.0 });
   mat.onBeforeCompile = shader => {
-    shader.vertexShader = 'varying vec3 vWPos;\n' + shader.vertexShader.replace('#include <begin_vertex>',
+    shader.vertexShader = 'varying vec3 vWPos;\nvarying vec3 vWNrm;\n' + shader.vertexShader.replace('#include <begin_vertex>',
       `#include <begin_vertex>
   #ifdef USE_INSTANCING
     vWPos = (modelMatrix * instanceMatrix * vec4(position, 1.0)).xyz;
+    vWNrm = normalize(mat3(modelMatrix) * mat3(instanceMatrix) * objectNormal);
   #else
     vWPos = (modelMatrix * vec4(position, 1.0)).xyz;
+    vWNrm = normalize(mat3(modelMatrix) * objectNormal);
   #endif`);
-    shader.fragmentShader = 'varying vec3 vWPos;\n' + GLSL_NOISE + shader.fragmentShader.replace('#include <color_fragment>',
-      `#include <color_fragment>
-  {
-    vec2 fq = mod(vWPos.xz, 1024.0);
-    float n = fNoise(fq * 0.85 + vWPos.y * 0.7) * 0.6 + fNoise(fq * 2.7 + vWPos.y * 2.1) * 0.4;
-    float sp = fHash(floor(fq * 6.5 + vWPos.y * 4.5));
-    float camD = length(vWPos - cameraPosition);
-    float nearF = 1.0 - smoothstep(45.0, 140.0, camD);
-    diffuseColor.rgb *= 0.72 + 0.52 * n + (sp - 0.5) * 0.24 * nearF;
-    diffuseColor.rgb += vec3(0.030, 0.048, 0.012) * smoothstep(0.55, 0.9, n);
-  }`);
+    shader.fragmentShader = 'varying vec3 vWPos;\nvarying vec3 vWNrm;\n' + GLSL_NOISE + shader.fragmentShader
+      .replace('#include <color_fragment>', `#include <color_fragment>
+    {
+      vec2 fq = mod(vWPos.xz, 1024.0);
+      float n = fNoise(fq * 0.85 + vWPos.y * 0.7) * 0.6 + fNoise(fq * 2.7 + vWPos.y * 2.1) * 0.4;
+      float sp = fHash(floor(fq * 6.5 + vWPos.y * 4.5));
+      float camD = length(vWPos - cameraPosition);
+      float nearF = 1.0 - smoothstep(45.0, 140.0, camD);
+      diffuseColor.rgb *= 0.72 + 0.52 * n + (sp - 0.5) * 0.24 * nearF;
+      diffuseColor.rgb += vec3(0.030, 0.048, 0.012) * smoothstep(0.55, 0.9, n);
+    }`)
+      .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+    roughnessFactor = clamp(0.82 + 0.2 * (fNoise(mod(vWPos.xz, 1024.0) * 0.85 + vWPos.y * 0.7) - 0.5), 0.03, 1.0);`);
   };
-  mat.customProgramCacheKey = () => 'foliage-v1';
+  mat.customProgramCacheKey = () => 'foliage-pbr-v1';
   return mat;
 }

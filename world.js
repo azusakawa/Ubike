@@ -1,7 +1,7 @@
 // world.js — 真實 DEM 地形 + 真實 OSM 3D 地圖資料(河川/湖泊/公路/鐵路/生態)
 // DEM: Mapzen Terrarium z10 瓦片 (153 張) → 2× 降採樣 → terrain/heightmap.bin
 import * as THREE from 'three';
-import { terrainMaterial, waterMaterial } from './surfaces.js';
+import { terrainMaterial, waterMaterial, roadMaterial } from './surfaces.js';
 
 // ---------- DEM(1152×2176 Float32LE,單位:公尺) ----------
 // 格式:[0..3] 寬(Uint32LE) [4..7] 高(Uint32LE) [8..] 海拔(公尺),row-major
@@ -410,12 +410,14 @@ function samplePath(flat, start) {
 }
 
 function makeBuilder(color) {
-  return { pos: [], col: color ? [] : null, idx: [] };
+  return { pos: [], col: color ? [] : null, idx: [], uv: [], lat: [] };
 }
-function pushVert(B, x, y, z, c) {
+function pushVert(B, x, y, z, c, u, v, lat) {
   const i = B.pos.length / 3;
   B.pos.push(x, y, z);
   if (B.col) B.col.push(c[0], c[1], c[2]);
+  B.uv.push(u, v);
+  B.lat.push(lat);
   return i;
 }
 function perp(pts, i) {
@@ -429,17 +431,20 @@ function perp(pts, i) {
 function addStrip(B, pts, width, color, offset, flatCross, deck, lateral = 0) {
   const n = pts.length; if (n < 2) return;
   const half = width / 2, base = B.pos.length / 3;
+  const cum = [0];
+  for (let i = 1; i < n; i++) cum.push(cum[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
   for (let i = 0; i < n; i++) {
     const [px, pz] = pts[i], [ox, oz] = perp(pts, i);
     const cx = px + ox * lateral, cz = pz + oz * lateral;
     const lx = cx + ox * half, lz = cz + oz * half, rx = cx - ox * half, rz = cz - oz * half;
     const yc = surfaceY(cx, cz, deck);
+    const u = cum[i] / 4;
     if (flatCross) {
       const y = yc + offset;
-      pushVert(B, lx, y, lz, color); pushVert(B, rx, y, rz, color);
+      pushVert(B, lx, y, lz, color, u, 1, 1); pushVert(B, rx, y, rz, color, u, 0, -1);
     } else {
-      pushVert(B, lx, Math.max(heightAt(lx, lz), yc) + offset, lz, color);
-      pushVert(B, rx, Math.max(heightAt(rx, rz), yc) + offset, rz, color);
+      pushVert(B, lx, Math.max(heightAt(lx, lz), yc) + offset, lz, color, u, 1, 1);
+      pushVert(B, rx, Math.max(heightAt(rx, rz), yc) + offset, rz, color, u, 0, -1);
     }
   }
   for (let i = 0; i < n - 1; i++) {
@@ -452,16 +457,19 @@ function addStrip(B, pts, width, color, offset, flatCross, deck, lateral = 0) {
 function addRibbon(B, pts, width, topColor, sideColor, offset) {
   const n = pts.length; if (n < 2) return;
   const half = width / 2, base = B.pos.length / 3;
+  const cum = [0];
+  for (let i = 1; i < n; i++) cum.push(cum[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
   for (let i = 0; i < n; i++) {
     const [px, pz] = pts[i], [ox, oz] = perp(pts, i);
     const lx = px + ox * half, lz = pz + oz * half, rx = px - ox * half, rz = pz - oz * half;
     const yTop = surfaceY(px, pz, true) + offset;
     const bl = Math.min(heightAt(lx, lz) - 0.05, yTop - 0.3);
     const br = Math.min(heightAt(rx, rz) - 0.05, yTop - 0.3);
-    pushVert(B, lx, yTop, lz, topColor);  // 0 topL
-    pushVert(B, rx, yTop, rz, topColor);  // 1 topR
-    pushVert(B, lx, bl, lz, sideColor);   // 2 botL
-    pushVert(B, rx, br, rz, sideColor);   // 3 botR
+    const u = cum[i] / 4;
+    pushVert(B, lx, yTop, lz, topColor, u, 1, 1);  // 0 topL
+    pushVert(B, rx, yTop, rz, topColor, u, 0, -1);  // 1 topR
+    pushVert(B, lx, bl, lz, sideColor, u, 1, 1);   // 2 botL
+    pushVert(B, rx, br, rz, sideColor, u, 0, -1);   // 3 botR
   }
   for (let i = 0; i < n - 1; i++) {
     const a = base + i * 4, b = a + 4;
@@ -478,13 +486,15 @@ function finishMesh(B, name, scene, matOpts = {}, color) {
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(B.pos, 3));
   if (B.col) geo.setAttribute('color', new THREE.Float32BufferAttribute(B.col, 3));
+  if (B.uv && B.uv.length) geo.setAttribute('uv', new THREE.Float32BufferAttribute(B.uv, 2));
+  if (B.lat && B.lat.length) geo.setAttribute('aLat', new THREE.Float32BufferAttribute(B.lat, 1));
   geo.setIndex(new THREE.BufferAttribute(new Uint32Array(B.idx), 1));
   geo.computeVertexNormals();
-  const { phong, water, ...opts } = matOpts;
-  const Mat = phong ? THREE.MeshPhongMaterial : THREE.MeshLambertMaterial;
-  const mat = water
-    ? waterMaterial({ color: color !== undefined ? color : 0xffffff, vertexColors: !!B.col, ...opts })
-    : new Mat({ color: color !== undefined ? color : 0xffffff, vertexColors: !!B.col, side: THREE.DoubleSide, ...opts });
+  const { phong, water, material, ...opts } = matOpts;
+  let mat;
+  if (material) mat = material;
+  else if (water) mat = waterMaterial({ color: color !== undefined ? color : 0xffffff, vertexColors: !!B.col, ...opts });
+  else mat = new THREE.MeshStandardMaterial({ color: color !== undefined ? color : 0xffffff, vertexColors: !!B.col, side: THREE.DoubleSide, roughness: 0.92, metalness: 0.0, ...opts });
   const mesh = new THREE.Mesh(geo, mat);
   mesh.name = name;
   scene.add(mesh);
@@ -505,9 +515,40 @@ export function buildRivers(scene) {
   return finishMesh(B, 'rivers_osm', scene, WATER_SPEC);
 }
 
-// ---------- 真實湖泊/水庫 ----------
+// ---------- 真實湖泊/水庫(每湖一條 mesh,小湖歸屬單一街廓時與街廓水池互斥) ----------
+const SECTOR_W = 900; // 與 sectors.js SECTOR 同步:全域公路/湖泊按 900 m 世界對齊街廓切分
+const globalRoadPieces = new Map(), globalLakePieces = new Map(); // sector key -> Mesh[]
+function regGlobalPiece(map, key, mesh) { let a = map.get(key); if (!a) map.set(key, a = []); a.push(mesh); }
+// 街廓載入時隱藏該範圍的全域粗略公路/湖面,卸載時顯示(權責互斥:同一範圍只畫一套)
+export function setSectorGlobalVisible(key, loaded) {
+  for (const m of globalRoadPieces.get(key) || []) m.visible = !loaded;
+  for (const m of globalLakePieces.get(key) || []) m.visible = !loaded;
+}
+const sectorKeyOf = (x, z) => Math.floor(x / SECTOR_W) + '_' + Math.floor(z / SECTOR_W);
+// 將取樣折線依 900 m 網格線切成各街廓的折線段
+function splitBySector(pts) {
+  const pieces = new Map();
+  const push = (key, p) => {
+    let arr = pieces.get(key); if (!arr) pieces.set(key, arr = []);
+    const last = arr[arr.length - 1];
+    if (!last || Math.hypot(last[0] - p[0], last[1] - p[1]) > 1e-6) arr.push(p);
+  };
+  for (let i = 0; i < pts.length - 1; i++) {
+    const [ax, az] = pts[i], [bx, bz] = pts[i + 1];
+    const ts = [0, 1];
+    if (ax !== bx) { const lo = Math.min(ax, bx), hi = Math.max(ax, bx); for (let gx = Math.ceil(lo / SECTOR_W) * SECTOR_W; gx < hi; gx += SECTOR_W) ts.push((gx - ax) / (bx - ax)); }
+    if (az !== bz) { const lo = Math.min(az, bz), hi = Math.max(az, bz); for (let gz = Math.ceil(lo / SECTOR_W) * SECTOR_W; gz < hi; gz += SECTOR_W) ts.push((gz - az) / (bz - az)); }
+    ts.sort((a, b) => a - b);
+    for (let k = 0; k + 1 < ts.length; k++) {
+      const A = [ax + (bx - ax) * ts[k], az + (bz - az) * ts[k]], B2 = [ax + (bx - ax) * ts[k + 1], az + (bz - az) * ts[k + 1]];
+      const key = sectorKeyOf((A[0] + B2[0]) / 2, (A[1] + B2[1]) / 2);
+      push(key, A); push(key, B2);
+    }
+  }
+  return pieces;
+}
 export function buildLakes(scene) {
-  const B = makeBuilder(null);
+  let li = 0;
   for (const L of mapData.lakes || []) {
     const p = L.p, contour = [];
     for (let i = 0; i < p.length; i += 2) {
@@ -518,14 +559,16 @@ export function buildLakes(scene) {
     if (contour.length > 2 && contour[0].distanceTo(contour[contour.length - 1]) < 1e-5) contour.pop();
     if (contour.length < 3) continue;
     const faces = THREE.ShapeUtils.triangulateShape(contour, []);
-    const base = B.pos.length / 3, y = Math.max(0, (L.l || 0) * V_SCALE + 0.08);
-    for (const c of contour) B.pos.push(c.x, y, c.y);
-    for (const f of faces) B.idx.push(base + f[0], base + f[1], base + f[2]);
+    const B = makeBuilder(null);
+    const y = Math.max(0, (L.l || 0) * V_SCALE + 0.08);
+    let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+    for (const c of contour) { x0 = Math.min(x0, c.x); x1 = Math.max(x1, c.x); z0 = Math.min(z0, c.y); z1 = Math.max(z1, c.y); B.pos.push(c.x, y, c.y); }
+    for (const f of faces) B.idx.push(f[0], f[1], f[2]);
+    const mesh = finishMesh(B, 'lake_' + (li++), scene, { ...WATER_SPEC, color: 0x3a86bd, transparent: true, opacity: 0.9 });
+    // 只有外框落在單一街廓內的湖才與街廓水池互斥;跨街廓大湖保留全域面(街廓水池鋪在其上)
+    if (mesh && x1 - x0 < SECTOR_W && z1 - z0 < SECTOR_W) regGlobalPiece(globalLakePieces, sectorKeyOf((x0 + x1) / 2, (z0 + z1) / 2), mesh);
   }
-  return finishMesh(B, 'lakes_osm', scene, {
-    ...WATER_SPEC, color: 0x3a86bd, transparent: true, opacity: 0.9,
-    polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
-  });
+  return null;
 }
 
 // ---------- 真實公路(國道/省道) ----------
@@ -571,21 +614,27 @@ export function roadDeckAt(x, z) {
 export function buildRoads(scene) {
   const out = [];
   deckGrid = new Map(); deckSegs = [];
-  // primary 以下由動態街廓(district.js)以真實路寬+人行道+標線繪製;全域只留 motorway/trunk 快速道路
+  // 全域只留 motorway/trunk 快速道路的粗略帶狀面;街廓載入時由 district 以真實路寬+人行道+標線接管,卸載時退回
   for (const cls of ['motorway', 'trunk']) {
     const style = ROAD_STYLE[cls];
     const top = srgb(style.top), side = srgb(style.side);
-    const B = makeBuilder(top);
+    const mats = new Map(); // sector key -> { B, mat }
     for (const flat of (mapData.roads && mapData.roads[cls]) || []) {
       const pts = samplePath(flat, 0);
-      if (pts.length >= 2) {
-        addRibbon(B, pts, style.w, top, side, 0.35); // 高於河面 0.15 m, 跨河時橋面在上
-        const ys = pts.map(p => surfaceY(p[0], p[1], true) + 0.35);
-        for (let i = 0; i < pts.length - 1; i++) addDeckSeg(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], ys[i], ys[i + 1], style.w / 2);
+      if (pts.length < 2) continue;
+      for (const [key, piece] of splitBySector(pts)) {
+        if (piece.length < 2) continue;
+        let ent = mats.get(key);
+        if (!ent) { ent = { B: makeBuilder(top), mat: roadMaterial() }; mats.set(key, ent); }
+        addRibbon(ent.B, piece, style.w, top, side, 0.35); // 高於河面 0.15 m, 跨河時橋面在上
+        const ys = piece.map(p => surfaceY(p[0], p[1], true) + 0.35);
+        for (let i = 0; i < piece.length - 1; i++) addDeckSeg(piece[i][0], piece[i][1], piece[i + 1][0], piece[i + 1][1], ys[i], ys[i + 1], style.w / 2);
       }
     }
-    const mesh = finishMesh(B, 'roads_' + cls, scene);
-    if (mesh) out.push(mesh);
+    for (const [key, ent] of mats) {
+      const mesh = finishMesh(ent.B, 'roads_' + cls + '_' + key, scene, { material: ent.mat });
+      if (mesh) { regGlobalPiece(globalRoadPieces, key, mesh); out.push(mesh); }
+    }
   }
   return out;
 }
