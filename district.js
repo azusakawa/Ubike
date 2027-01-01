@@ -5,6 +5,7 @@
 import * as THREE from 'three';
 import * as W from './world.js';
 import { facadeMaterial, greenMaterial } from './facade.js';
+import { roadMaterial, walkMaterial, pathMaterial, waterMaterial, foliageMaterial } from './surfaces.js';
 import { addSurfSeg, addSurfRing, addObstaclePoly, addObstacleCircle, addCrown, nlscRoofAt, groundAt } from './local.js';
 
 // 與 tools/bake-sectors.js 及 sectors.js 執行期解析器保持同步
@@ -38,17 +39,20 @@ const C_WALK = lin([0.70, 0.69, 0.66]), C_CURB = lin([0.82, 0.81, 0.78]), C_SKIR
 const C_MARK = lin([0.93, 0.93, 0.91]), C_YELLOW = lin([0.93, 0.80, 0.30]);
 const C_SOFFIT = lin([0.74, 0.72, 0.69]);
 const C_EDGE = lin([0.78, 0.77, 0.74]); // 綠地與人行道交界的水泥緣石
+const SIGN_COLS = [[0.62, 0.24, 0.20], [0.20, 0.36, 0.56], [0.20, 0.48, 0.32], [0.72, 0.55, 0.24], [0.85, 0.82, 0.74], [0.36, 0.28, 0.50], [0.28, 0.30, 0.33]];
 const CLASS_LIFT = [0.10, 0.08, 0.06, 0.04, 0.02, 0.0]; // primary..service 疊放次序(差距 > 同級偏差,路口重疊不會 Z-fighting)
 const PAVED_MAX = 5;
 const WALK_STEP = 3; // 有人行道的道路沿線每 3 m 一站,讓路口處的人行道切口精確
 
 // ---------- 共用材質/幾何(跨街廓共用,卸載時只釋放各街廓自己的幾何) ----------
 const MAT = {
-  road: new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }),
+  road: roadMaterial(),
+  walk: walkMaterial(),
+  path: pathMaterial(),
   mark: new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }),
   green: greenMaterial(),
   prop: new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }),
-  water: new THREE.MeshPhongMaterial({ color: 0x2f6fa8, shininess: 85, specular: 0x557799, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }),
+  water: waterMaterial({ color: 0x2f6fa8, polygonOffset: true }),
   facade: facadeMaterial({ vertexColors: true, side: THREE.DoubleSide, key: 'district' }),
 };
 const FX = (() => {
@@ -65,18 +69,25 @@ const FX = (() => {
   const L = (c, o) => new THREE.MeshLambertMaterial({ color: c, ...(o || {}) });
   return {
     unit, cyl, trunkGeo, crownGeo,
-    trunk: L(0x5a4632), crown: new THREE.MeshLambertMaterial({ flatShading: true }),
+    trunk: L(0x5a4632), crown: foliageMaterial(),
     mWood: L(0x8a5a33), mIron: L(0x3a3f44), mPole: L(0x50565c), mLamp: L(0xfff0c0, { emissive: 0x665522 }),
     mGreen: L(0x2f5d3a), mStone: L(0x9a958c), mYellow: L(0xf2a900),
     mPoiWater: new THREE.MeshPhongMaterial({ color: 0x3a86bd, shininess: 80, specular: 0x557799 }),
+    // 屋頂水塔/冷氣、號誌燈、招牌
+    mTank: new THREE.MeshPhongMaterial({ color: 0xc6ccd2, shininess: 95, specular: 0x99aabb }),
+    mAC: L(0xb7b8b2), mSteel: L(0x7d838a),
+    mSignal: L(0x2c3034), mOff: L(0x1e2124),
+    mRed: L(0xff3b30, { emissive: 0xd9261c }), mAmber: L(0xffb300, { emissive: 0x1a1200 }), mGreen: L(0x2fe060, { emissive: 0x0f7a2c }),
+    mSigns: [0x9e2f28, 0x2e5d8c, 0x2f7d4f, 0xc18a2a, 0xe4dfd0, 0x5a3f7a, 0x3c4046].map(c => L(c)),
   };
 })();
 
 // ---------- 幾何小工具 ----------
-function makeBuilder(meta) { return { pos: [], col: [], idx: [], meta: meta ? [] : null }; }
+function makeBuilder(meta, lat) { return { pos: [], col: [], idx: [], meta: meta ? [] : null, lat: lat ? [] : null }; }
 function vert(B, x, y, z, c, m) {
   B.pos.push(x, y, z); B.col.push(c[0], c[1], c[2]);
   if (B.meta) { if (m) B.meta.push(m[0], m[1], m[2]); else B.meta.push(0, 0, 0); }
+  if (B.lat) B.lat.push(999);
   return B.pos.length / 3 - 1;
 }
 function buildMesh(B, name, material) {
@@ -85,6 +96,7 @@ function buildMesh(B, name, material) {
   geo.setAttribute('position', new THREE.Float32BufferAttribute(B.pos, 3));
   geo.setAttribute('color', new THREE.Float32BufferAttribute(B.col, 3));
   if (B.meta) geo.setAttribute('aMeta', new THREE.Float32BufferAttribute(B.meta, 3));
+  if (B.lat) geo.setAttribute('aLat', new THREE.Float32BufferAttribute(B.lat, 1));
   geo.setIndex(new THREE.BufferAttribute(new Uint32Array(B.idx), 1));
   geo.computeVertexNormals();
   const mesh = new THREE.Mesh(geo, material);
@@ -175,12 +187,13 @@ function stations(pts) {
   return st;
 }
 // 沿線雙側各一頂點的面帶(每面帶獨立頂點 → 路緣/人行道轉折保持銳利法線)
-function strip2(B, st, offA, yA, colA, offB, yB, colB) {
+function strip2(B, st, offA, yA, colA, offB, yB, colB, latA, latB) {
   const n = st.length, base = B.pos.length / 3;
   for (let i = 0; i < n; i++) {
     const s = st[i];
-    vert(B, s.x + s.ox * offA, s.h + yA, s.z + s.oz * offA, colA);
-    vert(B, s.x + s.ox * offB, s.h + yB, s.z + s.oz * offB, colB);
+    const a = vert(B, s.x + s.ox * offA, s.h + yA, s.z + s.oz * offA, colA);
+    const b = vert(B, s.x + s.ox * offB, s.h + yB, s.z + s.oz * offB, colB);
+    if (B.lat) { B.lat[a] = latA ?? 999; B.lat[b] = latB ?? 999; }
   }
   for (let i = 0; i < n - 1; i++) {
     const a = base + i * 2, b = a + 2;
@@ -220,17 +233,17 @@ function walkRuns(ctx, st, width, ri) {
   }
   return runs;
 }
-function addPavedRibbon(B, st, width, lift, hasWalk, top, side, runs) {
+function addPavedRibbon(B, WK, st, width, lift, hasWalk, top, side, runs) {
   const hw0 = width / 2, hw = hw0 + WALK_W;
   strip2(B, st, hw0, lift, side, hw0, lift - 0.7, side);
-  strip2(B, st, hw0, lift, top, -hw0, lift, top);
+  strip2(B, st, hw0, lift, top, -hw0, lift, top, 1, -1);
   strip2(B, st, -hw0, lift, side, -hw0, lift - 0.7, side);
   if (!hasWalk) return;
   for (const sgn of [1, -1]) {
     for (const [i0, i1] of runs[sgn]) {
       const sub = st.slice(i0, i1 + 1), o = sgn;
       strip2(B, sub, hw * o, lift + WALK_LIFT, C_SKIRT, hw * o, lift - 0.65, C_SKIRT);
-      strip2(B, sub, hw * o, lift + WALK_LIFT, C_WALK, hw0 * o, lift + WALK_LIFT, C_WALK);
+      strip2(WK, sub, hw * o, lift + WALK_LIFT, C_WALK, hw0 * o, lift + WALK_LIFT, C_WALK, WALK_W, 0);
       strip2(B, sub, hw0 * o, lift + WALK_LIFT, C_CURB, hw0 * o, lift, C_CURB);
     }
   }
@@ -461,18 +474,53 @@ function addParapet(B, ring, top, col) {
     addFlatQuad(B, a2, b2, b3, a3, top + ph, [pc[0] * 1.06, pc[1] * 1.06, pc[2] * 1.06]);
   }
 }
-function addRoofBoxes(B, ring, cx, cz, top, col) {
-  const seed = cx * 0.071 + cz * 0.137;
-  const n = 1 + Math.floor(hash(seed) * 3);
-  for (let k = 0; k < n; k++) {
+function addRoofBoxes(ctx, ring, cx, cz, top, col) {
+  const B = ctx.prop, seed = cx * 0.071 + cz * 0.137;
+  const placed = [];
+  // 在屋頂多邊形內找不重疊的落點(k 為種子序號)
+  const spot = (rad, k) => {
     const v = ring[Math.floor(hash(seed + k * 3.1 + 1.7) * ring.length) % ring.length];
-    const t = 0.22 + hash(seed + k * 5.3 + 2.9) * 0.38;
+    const t = 0.18 + hash(seed + k * 5.3 + 2.9) * 0.42;
     const px = cx + (v[0] - cx) * t, pz = cz + (v[1] - cz) * t;
+    for (const p of placed) if (Math.hypot(p[0] - px, p[1] - pz) < p[2] + rad + 0.35) return null;
+    if (![[-1, -1], [1, -1], [1, 1], [-1, 1]].every(([sx, sz]) => pointInRing(px + sx * rad, pz + sz * rad, ring))) return null;
+    placed.push([px, pz, rad]);
+    return [px, pz];
+  };
+  const pushB = (mat, x, y, z, sx, sy, sz, rot) => { let a = ctx.fxBox.get(mat); if (!a) ctx.fxBox.set(mat, a = []); a.push(x, y, z, sx, sy, sz, rot); };
+  const pushC = (mat, x, y, z, d, h) => { let a = ctx.fxCyl.get(mat); if (!a) ctx.fxCyl.set(mat, a = []); a.push(x, y, z, d, h); };
+  // 樓梯間/機房
+  const n = 1 + Math.floor(hash(seed) * 2);
+  for (let k = 0; k < n; k++) {
     const hw = 1.1 + hash(seed + k * 7.7 + 0.3) * 1.3, hd = 0.9 + hash(seed + k * 9.1 + 4.1) * 1.1;
     const bh = 1.4 + hash(seed + k * 11.3 + 6.7) * 1.8;
-    if (![[-1, -1], [1, -1], [1, 1], [-1, 1]].every(([sx, sz]) => pointInRing(px + sx * hw, pz + sz * hd, ring))) continue;
+    const pos = spot(Math.max(hw, hd), k);
+    if (!pos) continue;
+    const [px, pz] = pos;
     const g = 0.50 + hash(seed + k * 13.7) * 0.12, c = lin([g, g, g - 0.015]);
     addBox(B, px - hw, pz - hd, px + hw, pz + hd, top, top + bh, c, [c[0] * 1.08, c[1] * 1.08, c[2] * 1.08]);
+  }
+  // 不鏽鋼水塔:水泥/鋼架底座 + 圓桶 + 桶蓋
+  if (hash(seed + 23.1) > 0.22) {
+    const tanks = 1 + Math.floor(hash(seed + 27.7) * 2);
+    for (let k = 0; k < tanks; k++) {
+      const r = 0.55 + hash(seed + k * 4.3 + 31.0) * 0.22, th = 1.5 + hash(seed + k * 2.9 + 37.0) * 0.6;
+      const pos = spot(r * 1.1, k + 5);
+      if (!pos) continue;
+      const [px, pz] = pos, stand = 0.42;
+      pushB(FX.mSteel, px, top + stand / 2, pz, r * 1.55, stand, r * 1.55, 0);
+      pushC(FX.mTank, px, top + stand + th / 2, pz, r * 2, th);
+      pushC(FX.mSteel, px, top + stand + th + 0.05, pz, r * 1.15, 0.1);
+    }
+  }
+  // 冷氣室外機(淺灰機體 + 深色底座)
+  const acs = 1 + Math.floor(hash(seed + 41.3) * 3);
+  for (let k = 0; k < acs; k++) {
+    const pos = spot(0.55, k + 9);
+    if (!pos) continue;
+    const [px, pz] = pos, yaw = hash(seed + k * 3.7 + 43.0) * Math.PI;
+    pushB(FX.mIron, px, top + 0.03, pz, 0.95, 0.06, 0.5, yaw);
+    pushB(FX.mAC, px, top + 0.42, pz, 0.85, 0.72, 0.36, yaw);
   }
 }
 // 臨寬路(路寬 ≥12 m、距路緣 ≤3 m)且最接近的那條邊
@@ -563,12 +611,25 @@ function addBuilding(ctx, entry) {
       addBox(prop, px - 0.18, pz - 0.18, px + 0.18, pz + 0.18, base, slabY, cc, cc);
       addObstacleCircle(ctx.owner, px, pz, 0.28, 0, base, slabY - base);
     }
+    // 騎樓招牌帶:一樓樓板下方沿街面分段彩色招牌(無文字),微凸出騎樓柱線
+    const Ls = Math.hypot(ex, ez), sgn = hash(cx * 0.03 + cz * 0.041);
+    const s0 = slabY - 0.92, s1 = slabY - 0.08, sxu = ex / Ls, szu = ez / Ls, ox = -nx, oz = -nz;
+    const span = 3.6 + sgn * 2.8;
+    for (let u = 0; u < Ls - 0.5; u += span) {
+      const u1 = Math.min(Ls, u + span - 0.08);
+      const c = lin(SIGN_COLS[Math.floor(hash(sgn * 91.7 + u * 0.37 + cx * 0.011) * SIGN_COLS.length) % SIGN_COLS.length]);
+      const o = 0.10 + 0.06 * hash(sgn * 13.1 + u * 0.91);
+      const p0 = [ax + sxu * u + ox * o, az + szu * u + oz * o], p1 = [ax + sxu * u1 + ox * o, az + szu * u1 + oz * o];
+      addWallQuad(prop, p0, p1, s0, s1, c);
+      addFlatQuad(prop, p0, p1, [p1[0] + nx * 0.14, p1[1] + nz * 0.14], [p0[0] + nx * 0.14, p0[1] + nz * 0.14], s1, [c[0] * 1.12, c[1] * 1.12, c[2] * 1.12]);
+      addFlatQuad(prop, p0, p1, [p1[0] + nx * 0.14, p1[1] + nz * 0.14], [p0[0] + nx * 0.14, p0[1] + nz * 0.14], s0, [c[0] * 0.7, c[1] * 0.7, c[2] * 0.7]);
+    }
   } else {
     addWalls(fac, ring, base, top, col, fmeta);
     addRoof(fac, ring, top, col);
   }
   addParapet(prop, ring, top, col);
-  addRoofBoxes(prop, ring, cx, cz, top, col);
+  addRoofBoxes(ctx, ring, cx, cz, top, col);
 }
 
 // ---------- 地形貼合多邊形(綠地/鋪面) ----------
@@ -711,10 +772,70 @@ function addTrees(ctx, data) {
   }
 }
 
+// ---------- 路口號誌(懸臂三燈)與沿路路燈(程序化,沿車行道路) ----------
+function addSignalsAndLamps(ctx, rds, addBoxF, addCylF) {
+  for (const r of rds) {
+    if (!r.paved || r.width < 7) continue;
+    const pts = r.pts, n = pts.length, cum = polyCum(pts), total = cum[cum.length - 1];
+    // --- 號誌:端點接其他車行道路時,在停止線旁(人行道靠路緣)設桿,懸臂伸向車道上方 ---
+    if (r.code <= 4) for (const end of [0, 1]) {
+      const p = end ? pts[n - 1] : pts[0], q = end ? pts[n - 2] : pts[1];
+      let tx = p[0] - q[0], tz = p[1] - q[1]; const L = Math.hypot(tx, tz) || 1; tx /= L; tz /= L;
+      const list = cellList(ctx.roadGrid, p[0], p[1]);
+      if (!list) continue;
+      let ext = -1, seed = r.ri * 1.37;
+      for (const s of list) {
+        if (s.ri === r.ri || !s.paved) continue;
+        if (distToSeg(p[0], p[1], s.ax, s.az, s.bx, s.bz) > 0.8) continue;
+        const sl = Math.hypot(s.bx - s.ax, s.bz - s.az) || 1;
+        const sin = Math.abs((tx * (s.bz - s.az) - tz * (s.bx - s.ax)) / sl);
+        if (sin < JUNC_SIN) continue;
+        ext = Math.max(ext, s.half / sin); seed += s.ax * 0.013 + s.az * 0.017 + sin;
+      }
+      if (ext < 0 || total < ext + 10) continue;
+      const back = Math.max(1.8, ext + 1.2) + 0.5;
+      const c = polyAt(pts, cum, end ? total - back : back); // 近停止線處
+      const rx = -tz, rz = tx; // 行進方向右側
+      const off = r.width / 2 + 0.65, sx = c[0] + rx * off, sz = c[1] + rz * off;
+      if (inBuilding(ctx, sx, sz, 0.3) || nlscRoofAt(sx, sz) > 0 || inWater(ctx, sx, sz) || inCarriageway(ctx, sx, sz, 0.25)) continue;
+      const y = groundAt(sx, sz);
+      addCylF(FX.mPole, sx, y + 3.0, sz, 0.17, 6.0);
+      addObstacleCircle(ctx.owner, sx, sz, 0.22, 1, y, 6.0);
+      const dx = -rx, dz = -rz, armLen = Math.max(2.0, r.width / 2 - 0.4), yaw = Math.atan2(dx, dz);
+      addBoxF(FX.mPole, sx + dx * (armLen * 0.5 + 0.1), y + 5.78, sz + dz * (armLen * 0.5 + 0.1), 0.11, 0.11, armLen, yaw);
+      const hx = sx + dx * (armLen - 0.15), hz = sz + dz * (armLen - 0.15), hy = y + 5.36;
+      const yawF = Math.atan2(-tx, -tz), fx = -tx, fz = -tz;
+      addBoxF(FX.mSignal, hx, hy, hz, 0.36, 1.02, 0.26, yawF); // 燈箱(紅在上)
+      addBoxF(FX.mSignal, hx, hy + 0.57, hz, 0.5, 0.06, 0.4, yawF); // 遮光帽
+      const lit = hash(seed + ext * 0.73 + end * 3.1) > 0.5 ? 0 : 2; // 0 紅 1 黃 2 綠
+      for (let j = 0; j < 3; j++) {
+        const ly = hy + (1 - j) * 0.31, mat = j === lit ? (j === 0 ? FX.mRed : j === 1 ? FX.mAmber : FX.mGreen) : FX.mOff;
+        addBoxF(mat, hx + fx * 0.135, ly, hz + fz * 0.135, 0.23, 0.23, 0.05, yawF);
+      }
+      ctx.st.furniture++;
+    }
+    // --- 路燈:沿路每 ~34 m 交錯兩側,距路緣 0.75 m(人行道上),避開其他道路/建築/水面 ---
+    const spacing = 34 + (r.ri % 3) * 3;
+    for (let s = 14 + (r.ri % 4) * 4, k = 0; s < total - 10; s += spacing, k++) {
+      const a = polyAt(pts, cum, Math.max(0, s - 1)), b = polyAt(pts, cum, Math.min(total, s + 1));
+      let tx = b[0] - a[0], tz = b[1] - a[1]; const L = Math.hypot(tx, tz) || 1; tx /= L; tz /= L;
+      const side = ((k + r.ri) & 1) ? 1 : -1, c = polyAt(pts, cum, s);
+      const off = r.width / 2 + 0.75, lx = c[0] - tz * side * off, lz = c[1] + tx * side * off;
+      if (!clearWalk(ctx, lx, lz, r.ri) || inBuilding(ctx, lx, lz, 0.35) || nlscRoofAt(lx, lz) > 0 || inWater(ctx, lx, lz)) continue;
+      const y = groundAt(lx, lz), dx = tz * side, dz = -tx * side, yaw = Math.atan2(dx, dz);
+      addCylF(FX.mPole, lx, y + 2.9, lz, 0.14, 5.8);
+      addBoxF(FX.mPole, lx + dx * 0.7, y + 5.68, lz + dz * 0.7, 0.07, 0.07, 1.45, yaw);
+      addBoxF(FX.mLamp, lx + dx * 1.38, y + 5.6, lz + dz * 1.38, 0.26, 0.1, 0.56, yaw);
+      addObstacleCircle(ctx.owner, lx, lz, 0.18, 1, y, 5.8);
+      ctx.st.furniture++;
+    }
+  }
+}
+
 // ---------- 街道家具(OSM 節點;避開建築/NLSC/車道/水面) ----------
-function addFurniture(ctx, data) {
+function addFurniture(ctx, data, rds) {
   const pois = data.pois || {};
-  const boxParts = new Map(), cylParts = new Map();
+  const boxParts = ctx.fxBox, cylParts = ctx.fxCyl;
   const addBoxF = (mat, x, y, z, sx, sy, sz, rot) => { let a = boxParts.get(mat); if (!a) boxParts.set(mat, a = []); a.push(x, y, z, sx, sy, sz, rot); };
   const addCylF = (mat, x, y, z, d, h) => { let a = cylParts.get(mat); if (!a) cylParts.set(mat, a = []); a.push(x, y, z, d, h); };
   const loc = (x, z, th, lx, lz) => [x + lx * Math.cos(th) + lz * Math.sin(th), z - lx * Math.sin(th) + lz * Math.cos(th)];
@@ -772,7 +893,7 @@ function addFurniture(ctx, data) {
     for (const k of [-1.7, 0, 1.7]) { const [cx, cz] = loc(x, z, th, k, 0); addObstacleCircle(ctx.owner, cx, cz, 1.05, 4, y, 0.95); }
     ctx.st.furniture++;
   }
-  ctx.fxBox = boxParts; ctx.fxCyl = cylParts;
+  addSignalsAndLamps(ctx, rds, addBoxF, addCylF);
 }
 
 // ---------- 主建置 ----------
@@ -781,9 +902,9 @@ export function districtTotals() { return { ...TOTALS }; }
 
 export function buildDistrict(scene, owner, data) {
   const ctx = {
-    owner, fac: makeBuilder(true), prop: makeBuilder(), road: makeBuilder(), path: makeBuilder(), marks: makeBuilder(),
+    owner, fac: makeBuilder(true), prop: makeBuilder(), road: makeBuilder(false, true), walk: makeBuilder(false, true), path: makeBuilder(), marks: makeBuilder(),
     green: makeBuilder(), water: makeBuilder(),
-    roadGrid: new Map(), bldGrid: new Map(), buildings: [], waters: [], parks: [], trees: [], fxBox: null, fxCyl: null,
+    roadGrid: new Map(), bldGrid: new Map(), buildings: [], waters: [], parks: [], trees: [], fxBox: new Map(), fxCyl: new Map(),
     st: { buildings: 0, skippedNlsc: 0, arcades: 0, roads: 0, walks: 0, areas: 0, trees: 0, furniture: 0 },
   };
 
@@ -817,7 +938,7 @@ export function buildDistrict(scene, owner, data) {
       const top = lin([g, g + 0.005, g + 0.02]);
       const side = [top[0] * 0.6, top[1] * 0.6, top[2] * 0.62];
       const runs = hasWalk ? walkRuns(ctx, st, width, ri) : null;
-      addPavedRibbon(ctx.road, st, width, lift, hasWalk, top, side, runs);
+      addPavedRibbon(ctx.road, ctx.walk, st, width, lift, hasWalk, top, side, runs);
       addSurfSeg(owner, pts, width / 2, lift);
       if (hasWalk) {
         const mid = width / 2 + WALK_W / 2;
@@ -875,14 +996,15 @@ export function buildDistrict(scene, owner, data) {
 
   // ----- 樹木與街道家具 -----
   addTrees(ctx, data);
-  addFurniture(ctx, data);
+  addFurniture(ctx, data, rds);
 
   // ----- 建立網格並加入場景 -----
   const group = new THREE.Group();
   group.name = 'district_' + owner;
   const add = m => { if (m) group.add(m); };
   add(buildMesh(ctx.road, 'roads', MAT.road));
-  add(buildMesh(ctx.path, 'paths', MAT.road));
+  add(buildMesh(ctx.walk, 'walks', MAT.walk));
+  add(buildMesh(ctx.path, 'paths', MAT.path));
   add(buildMesh(ctx.marks, 'marks', MAT.mark));
   add(buildMesh(ctx.green, 'paving', MAT.green));
   if (ctx.water.pos.length) {

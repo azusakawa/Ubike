@@ -1,6 +1,7 @@
 // world.js — 真實 DEM 地形 + 真實 OSM 3D 地圖資料(河川/湖泊/公路/鐵路/生態)
 // DEM: Mapzen Terrarium z10 瓦片 (153 張) → 2× 降採樣 → terrain/heightmap.bin
 import * as THREE from 'three';
+import { terrainMaterial, waterMaterial } from './surfaces.js';
 
 // ---------- DEM(1152×2176 Float32LE,單位:公尺) ----------
 // 格式:[0..3] 寬(Uint32LE) [4..7] 高(Uint32LE) [8..] 海拔(公尺),row-major
@@ -299,7 +300,7 @@ export function buildTerrain(scene, segX = 768, segY = 1536) {
   for (let i = 0; i < idx.length; i += 3) { const t = idx[i + 1]; idx[i + 1] = idx[i + 2]; idx[i + 2] = t; }
   geo.index.needsUpdate = true;
   geo.computeVertexNormals();
-  const mesh = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ vertexColors: true }));
+  const mesh = new THREE.Mesh(geo, terrainMaterial());
   mesh.name = 'terrain';
   scene.add(mesh);
   return mesh;
@@ -309,7 +310,7 @@ export function buildTerrain(scene, segX = 768, segY = 1536) {
 export function buildWater(scene) {
   const water = new THREE.Mesh(
     new THREE.PlaneGeometry(1200000, 1200000, 16, 16),
-    new THREE.MeshPhongMaterial({ color: 0x2470b3, transparent: true, opacity: 0.82, shininess: 85, specular: 0x557799 })
+    waterMaterial({ color: 0x2470b3, transparent: true, opacity: 0.82 })
   );
   water.rotation.x = -Math.PI / 2;
   water.position.set((wx(BOUNDS.lonW) + wx(BOUNDS.lonE)) / 2, 0.02, (wz(BOUNDS.latN) + wz(BOUNDS.latS)) / 2);
@@ -417,12 +418,11 @@ function finishMesh(B, name, scene, matOpts = {}, color) {
   if (B.col) geo.setAttribute('color', new THREE.Float32BufferAttribute(B.col, 3));
   geo.setIndex(new THREE.BufferAttribute(new Uint32Array(B.idx), 1));
   geo.computeVertexNormals();
-  const { phong, ...opts } = matOpts;
+  const { phong, water, ...opts } = matOpts;
   const Mat = phong ? THREE.MeshPhongMaterial : THREE.MeshLambertMaterial;
-  const mat = new Mat({
-    color: color !== undefined ? color : 0xffffff,
-    vertexColors: !!B.col, side: THREE.DoubleSide, ...opts,
-  });
+  const mat = water
+    ? waterMaterial({ color: color !== undefined ? color : 0xffffff, vertexColors: !!B.col, ...opts })
+    : new Mat({ color: color !== undefined ? color : 0xffffff, vertexColors: !!B.col, side: THREE.DoubleSide, ...opts });
   const mesh = new THREE.Mesh(geo, mat);
   mesh.name = name;
   scene.add(mesh);
@@ -430,7 +430,7 @@ function finishMesh(B, name, scene, matOpts = {}, color) {
 }
 
 // 水面有微弱太陽反射(Phong 鏡面),讓它看起來是水而非蓝色_paint
-const WATER_SPEC = { phong: true, shininess: 85, specular: 0x557799 };
+const WATER_SPEC = { water: true };
 
 // ---------- 真實河川 ----------
 export function buildRivers(scene) {

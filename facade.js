@@ -1,8 +1,13 @@
 // facade.js — 程序化立面: 窗框+玻璃漸層+窗台、外牆磁磚/水泥雜訊、一樓店面、玻璃帷幕、草地噪點
 import * as THREE from 'three';
 
-const NOISE_GLSL = `
-float fHash(vec2 p) { p = fract(p * vec2(123.34, 345.45)); p += dot(p, p + 34.345); return fract(p.x * p.y); }
+export const GLSL_NOISE = `
+// 世界座標達 1e5 公尺級:先用小乘數降階再混合,避免大數相乘讓 fract 失去精度(雜訊整片變平)
+float fHash(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
 float fNoise(vec2 p) {
   vec2 i = floor(p), f = fract(p);
   f = f * f * (3.0 - 2.0 * f);
@@ -21,7 +26,7 @@ export function facadeMaterial({ vertexColors = true, side = THREE.DoubleSide, k
   vWNormal = normalize(mat3(modelMatrix) * objectNormal);
   vMeta = ${meta ? 'aMeta' : 'vec3(-100000.0, 0.0, 0.0)'};`
       );
-    shader.fragmentShader = 'varying vec3 vWPos;\nvarying vec3 vWNormal;\nvarying vec3 vMeta;\n' + NOISE_GLSL +
+    shader.fragmentShader = 'varying vec3 vWPos;\nvarying vec3 vWNormal;\nvarying vec3 vMeta;\n' + GLSL_NOISE +
       shader.fragmentShader.replace(
         '#include <color_fragment>',
         `#include <color_fragment>
@@ -29,7 +34,7 @@ export function facadeMaterial({ vertexColors = true, side = THREE.DoubleSide, k
     vec3 fn = normalize(vWNormal);
     float wall = 1.0 - smoothstep(0.45, 0.8, abs(fn.y));
     if (wall > 0.01) {
-      float u = dot(vWPos.xz, normalize(vec2(-fn.z, fn.x) + vec2(1e-4, 0.0)));
+      float u = mod(dot(vWPos.xz, normalize(vec2(-fn.z, fn.x) + vec2(1e-4, 0.0))), 512.0);
       float y = vWPos.y;
       float baseY = vMeta.x, style = vMeta.y; // style: 0米白 1淺灰 2淡卡其 3暗紅磚 4玻璃帷幕
       float camD = length(vWPos - cameraPosition);
@@ -37,9 +42,12 @@ export function facadeMaterial({ vertexColors = true, side = THREE.DoubleSide, k
       float grnd = (1.0 - smoothstep(baseY + 3.2, baseY + 3.55, y)) * step(baseY - 2.0, y);
       vec3 base = diffuseColor.rgb;
       vec3 wallCol = base;
-      // 外牆質感: 低對比雜訊 + 二丁掛格線 / 暗紅磚錯縫
+      // 外牆質感: 低對比雜訊 + 雨痕/髒污 + 二丁掛格線 / 暗紅磚錯縫
       float grain = (fNoise(vec2(u, y) * 4.7) - 0.5) * 0.10 + (fNoise(vec2(u, y) * 19.0) - 0.5) * 0.05;
-      wallCol *= 1.0 + grain * (0.7 + 0.5 * nearF);
+      float streak = (fNoise(vec2(u * 1.6, y * 0.22) + 3.1) - 0.5) * 0.11 + (fNoise(vec2(u * 0.55, y * 0.05 + 7.7)) - 0.5) * 0.12;
+      wallCol *= 1.0 + grain * (0.7 + 0.5 * nearF) + streak;
+      wallCol *= 0.93 + 0.07 * smoothstep(baseY - 0.5, baseY + 1.1, y); // 牆腳濺污
+      if (y > baseY + 2.0) wallCol *= 0.97 + 0.03 * smoothstep(baseY + 2.0, baseY + 14.0, y);
       if (style > 2.5 && style < 3.5) {
         vec2 bc = vec2(u / 0.46, y / 0.17);
         bc.x += 0.5 * mod(floor(bc.y), 2.0);
@@ -61,6 +69,9 @@ export function facadeMaterial({ vertexColors = true, side = THREE.DoubleSide, k
       float gTop = clamp((f.y - 0.26) / 0.50, 0.0, 1.0);
       vec3 glassCol = mix(vec3(0.15, 0.23, 0.30), vec3(0.025, 0.045, 0.075), gTop);
       glassCol = glassCol * (0.85 + 0.3 * gTop) + vec3(0.05, 0.07, 0.09) * winH + vec3(0.05, 0.06, 0.07) * (1.0 - gTop);
+      // 部分窗戶拉下窗簾/百葉(上半部淺灰)
+      float blind = step(0.72, fHash(id + 5.3 + style * 2.1));
+      glassCol = mix(glassCol, vec3(0.40, 0.38, 0.33) * (0.78 + 0.4 * winH), blind * smoothstep(0.32, 0.62, f.y) * nearF);
       float mull = step(0.485, f.x) * step(f.x, 0.515) * step(0.26, f.y) * step(f.y, 0.76);
       float sill = step(0.16, f.x) * step(f.x, 0.84) * step(0.175, f.y) * step(f.y, 0.215);
       vec3 upCol = mix(wallCol, vec3(0.045, 0.05, 0.06), frame);
@@ -91,12 +102,14 @@ export function facadeMaterial({ vertexColors = true, side = THREE.DoubleSide, k
       officeCol = mix(officeCol, officeCol * 1.35 + vec3(0.03, 0.025, 0.015), grnd * 0.55);
       diffuseColor.rgb = mix(regular, officeCol, step(3.5, style));
     } else {
-      diffuseColor.rgb *= 1.06;
+      // 屋頂: 瀝青防水層/水泥粉刷的日曬斑駁
+      vec2 rq = mod(vWPos.xz, 512.0);
+      diffuseColor.rgb *= 1.02 + 0.10 * fNoise(rq * 0.35) + 0.04 * (fNoise(rq * 1.7) - 0.5);
     }
   }`
       );
   };
-  mat.customProgramCacheKey = () => 'facade-v2-' + key;
+  mat.customProgramCacheKey = () => 'facade-v4-' + key;
   return mat;
 }
 
@@ -108,22 +121,30 @@ export function greenMaterial() {
       `#include <begin_vertex>
   vWPos = (modelMatrix * vec4(position, 1.0)).xyz;`
     );
-    shader.fragmentShader = 'varying vec3 vWPos;\n' + NOISE_GLSL + shader.fragmentShader.replace(
+    shader.fragmentShader = 'varying vec3 vWPos;\n' + GLSL_NOISE + shader.fragmentShader.replace(
       '#include <color_fragment>',
       `#include <color_fragment>
   {
     float grassy = smoothstep(0.01, 0.05, diffuseColor.g - max(diffuseColor.r, diffuseColor.b));
     if (grassy > 0.01) {
+      vec2 q = mod(vWPos.xz, 1024.0);
       float camD = length(vWPos - cameraPosition);
-      float nearF = 1.0 - smoothstep(35.0, 90.0, camD);
-      float n = fNoise(vWPos.xz * 2.7) * 0.6 + fNoise(vWPos.xz * 11.0) * 0.4;
-      float speck = smoothstep(0.60, 0.80, fHash(floor(vWPos.xz * 9.0))) * nearF;
-      diffuseColor.rgb *= 1.0 + (n - 0.5) * 0.18 * grassy;
-      diffuseColor.rgb += vec3(0.022, 0.038, 0.010) * speck * grassy;
+      float nearF = 1.0 - smoothstep(40.0, 110.0, camD);
+      float midF = 1.0 - smoothstep(180.0, 520.0, camD);
+      float ptn = fNoise(q * 0.07) * 0.6 + fNoise(q * 0.23 + 4.1) * 0.4;   // 乾濕/修剪區塊
+      float n = fNoise(q * 1.9) * 0.6 + fNoise(q * 7.5 + 2.2) * 0.4;         // 草叢團塊
+      float sp = fHash(floor(q * 16.0) + 3.1);                               // 草葉亮點
+      diffuseColor.rgb *= 1.0 + (ptn - 0.5) * 0.28 * grassy;
+      diffuseColor.rgb *= 1.0 + (n - 0.5) * 0.30 * grassy * midF;
+      diffuseColor.rgb += vec3(0.035, 0.05, 0.012) * smoothstep(0.78, 0.96, sp) * grassy * nearF;
+      diffuseColor.rgb *= 1.0 - 0.15 * smoothstep(0.72, 0.95, fHash(floor(q * 30.0) + 7.7)) * grassy * nearF;
+      // 枯黃斑塊
+      float dry = smoothstep(0.60, 0.82, fNoise(q * 0.045 + 13.0)) * grassy * midF;
+      diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.24, 1.07, 0.72), dry * 0.45);
     }
   }`
     );
   };
-  mat.customProgramCacheKey = () => 'green-v1';
+  mat.customProgramCacheKey = () => 'green-v3';
   return mat;
 }
