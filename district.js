@@ -7,7 +7,6 @@ import * as W from './world.js';
 import { facadeMaterial, greenMaterial, GLSL_NOISE } from './facade.js';
 import { roadMaterial, walkMaterial, pathMaterial, waterMaterial } from './surfaces.js';
 import { addSurfSeg, addSurfRing, addObstaclePoly, addObstacleCircle, addCrown, nlscRoofAt, nlscRoofHeight, suppressNlsc, unsuppressNlsc, flatRing, groundAt } from './local.js';
-import { setNlscSubHidden } from './nlsc-buildings.js';
 
 // 與 tools/bake-sectors.js 及 sectors.js 執行期解析器保持同步
 export const ROAD_CLASSES = ['motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'residential', 'unclassified', 'service', 'living_street', 'pedestrian', 'footway', 'cycleway', 'path', 'steps', 'track'];
@@ -77,29 +76,30 @@ const MAT = {
 const FX = (() => {
   const unit = new THREE.BoxGeometry(1, 1, 1), cyl = new THREE.CylinderGeometry(0.5, 0.5, 1, 10);
   const trunkGeo = new THREE.CylinderGeometry(0.14, 0.24, 4.4, 6); trunkGeo.translate(0, 2.2, 0);
-  // 葉簇貼圖幾何:5 張交錯豎直卡片(正交對 + 傾斜),每張 1×1 單位、uv 0..1
-  const leafGeo = (() => {
+  // 葉簇貼圖幾何:交錯豎直卡片(正交對 + 傾斜),每張 1×1 單位、uv 0..1;Ring 1 用 3 張低面數、Ring 0 用 7 張高細節
+  const leafGeoOf = quads => {
     const pos = [], uv = [], idx = [];
     const quad = (yaw, tilt) => {
       const dir = [Math.sin(yaw), 0, Math.cos(yaw)];
       const side = [-dir[2], 0, dir[0]];
       const base = pos.length / 3;
-      const cy = Math.cos(tilt), sy = Math.sin(tilt);
-      const top = [dir[0] * 0, 0.5 * cy, dir[2] * 0]; // 頂點向外傾
+      const cy = Math.cos(tilt);
       const tl = [-side[0] * 0.5, 0.5 * cy, -side[2] * 0.5], tr = [side[0] * 0.5, 0.5 * cy, side[2] * 0.5];
       const bl = [-side[0] * 0.5, -0.5, -side[2] * 0.5], br = [side[0] * 0.5, -0.5, side[2] * 0.5];
       pos.push(...tl, ...tr, ...br, ...bl);
       uv.push(0, 1, 1, 1, 1, 0, 0, 0);
       idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
     };
-    quad(0, 0); quad(Math.PI / 2, 0); quad(Math.PI / 4, 0.25); quad(-Math.PI / 4, 0.25); quad(Math.PI * 0.75, 0.35);
+    for (const [yaw, tilt] of quads) quad(yaw, tilt);
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
     g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
     g.setIndex(idx);
     g.computeVertexNormals();
     return g;
-  })();
+  };
+  const leafGeoLo = leafGeoOf([[0, 0], [Math.PI / 2, 0], [Math.PI / 4, 0.25]]);
+  const leafGeoHi = leafGeoOf([[0, 0], [Math.PI / 2, 0], [Math.PI / 4, 0.25], [-Math.PI / 4, 0.25], [Math.PI * 0.75, 0.35], [Math.PI * 0.6, 0.15], [-Math.PI * 0.7, 0.15]]);
   const leafTex = (() => {
     const S = 256, cv = document.createElement('canvas'); cv.width = cv.height = S;
     const ctx = cv.getContext('2d');
@@ -119,7 +119,7 @@ const FX = (() => {
   const leafMat = new THREE.MeshStandardMaterial({ map: leafTex, alphaTest: 0.4, side: THREE.DoubleSide, roughness: 0.85, metalness: 0.0 });
   leafMat.customDepthMaterial = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, map: leafTex, alphaTest: 0.4 });
   return {
-    unit, cyl, trunkGeo, leafGeo, leafMat,
+    unit, cyl, trunkGeo, leafGeoLo, leafGeoHi, leafMat,
     trunk: L(0x5a4632),
     mWood: L(0x8a5a33), mIron: L(0x3a3f44), mPole: L(0x50565c), mLamp: L(0xfff0c0, { emissive: 0x665522, roughness: 0.35 }),
     mGreen: L(0x2f5d3a), mStone: L(0x9a958c), mYellow: L(0xf2a900),
@@ -643,6 +643,7 @@ function addBuilding(ctx, entry) {
   let cx = 0, cz = 0;
   for (const p of ring) { cx += p[0]; cz += p[1]; }
   cx /= ring.length; cz /= ring.length;
+  if (ctx.sub && (Math.floor(cx / 225) !== ctx.sub.six || Math.floor(cz / 225) !== ctx.sub.siz)) return;
   // 官方 NLSC 屋頂覆蓋:中心 + 頂點有 ≥50% 落在官方屋頂內就跳過(不重複疊圖)
   // Ring 0(detail)不跳過:改用 NLSC 屋頂高度作 OSM 建築的真實高度,並以 OSM 足跡抑制該區 NLSC
   let cov = nlscRoofAt(cx, cz) > 0 ? 1 : 0;
@@ -861,22 +862,25 @@ function nearPath(ctx, x, z) {
 }
 
 // ---------- 樹木 ----------
-function makeTree(ctx, x, z, s, seed) {
+function makeTree(ctx, x, z, s, seed, hi) {
   const rot = hash(seed * 7.13) * 6.283;
   const rx = s * (2.0 + hash(seed * 3.7) * 1.0), ry = s * (2.0 + hash(seed * 5.1) * 1.0);
   const y = groundAt(x, z);
-  ctx.trees.push({ x, z, y, s, rx, ry, rot });
+  ctx.trees.push({ x, z, y, s, rx, ry, rot, hi: !!hi });
   addObstacleCircle(ctx.owner, x, z, 0.24 * s + 0.06, 0, y, 4.4 * s); // 樹幹碰撞/遮擋
   addCrown(ctx.owner, x, z, y + 4.4 * s + ry * 0.45, rx, ry);
   ctx.st.trees++;
 }
 const START_X = W.wx(121.5355), START_Z = W.wz(25.0315);
-function addTrees(ctx, data) {
+function addTrees(ctx, data, six, siz, ring) {
+  const hi = ring === 0;
+  const inSub = (x, z) => Math.floor(x / 225) === six && Math.floor(z / 225) === siz;
   let seed = 1;
   for (let i = 0; i + 1 < (data.trees || []).length; i += 2) {
     const x = W.wx(data.trees[i]), z = W.wz(data.trees[i + 1]);
+    if (!inSub(x, z)) continue;
     if (inBuilding(ctx, x, z, 0.5) || nlscRoofAt(x, z) > 0 || onOrNearRoad(ctx, x, z, 0.3) || inWater(ctx, x, z)) continue;
-    makeTree(ctx, x, z, 0.8 + hash(seed * 1.9) * 0.45, seed++);
+    makeTree(ctx, x, z, 0.8 + hash(seed * 1.9) * 0.45, seed++, hi);
   }
   // 公園/花園內依真實邊界散布(避開建築、道路含人行道、水池與起點 18 m);森林以較疏間距長出較大樹冠
   for (let pi = 0; pi < ctx.parks.length; pi++) {
@@ -887,6 +891,7 @@ function addTrees(ctx, data) {
         if (h < skip) continue;
         const x = (gx + 0.2 + hash(gx * 3.1 + gz * 7.7 + pi) * 0.6) * SPACING;
         const z = (gz + 0.2 + hash(gx * 5.3 + gz * 2.9 + pi) * 0.6) * SPACING;
+        if (!inSub(x, z)) continue;
         if (x < b.x0 || x > b.x1 || z < b.z0 || z > b.z1) continue;
         if (Math.hypot(x - START_X, z - START_Z) < 18) continue;
         if (!pointInRing(x, z, pr)) continue;
@@ -894,7 +899,7 @@ function addTrees(ctx, data) {
         if (inBuilding(ctx, x, z, 0.8) || nlscRoofAt(x, z) > 0) continue;
         if (onOrNearRoad(ctx, x, z, 2.2)) continue;
         const s = (b.wild ? 1.0 : 0.85) + hash(gx * 9.1 + gz * 4.3 + pi) * 0.5;
-        makeTree(ctx, x, z, s, 90000 + gx * 131 + gz * 17 + pi);
+        makeTree(ctx, x, z, s, 90000 + gx * 131 + gz * 17 + pi, hi);
       }
     }
   }
@@ -1034,17 +1039,19 @@ function addSignalsAndLamps(ctx, rds, addBoxF, addCylF, addDiscF) {
 }
 
 // ---------- 街道家具(OSM 節點;避開建築/NLSC/車道/水面) ----------
-function addFurniture(ctx, data, rds) {
+function addFurniture(ctx, data, six, siz, ring) {
   const pois = data.pois || {};
+  const inSub = (x, z) => Math.floor(x / 225) === six && Math.floor(z / 225) === siz;
+  const detail = ring === 0; // Ring 1 省略細部街道家具(長椅/垃圾桶/飲水台/噴泉)
   const boxParts = ctx.fxBox, cylParts = ctx.fxCyl, discParts = ctx.fxDisc;
   const addBoxF = (mat, x, y, z, sx, sy, sz, rot) => { let a = boxParts.get(mat); if (!a) boxParts.set(mat, a = []); a.push(x, y, z, sx, sy, sz, rot); };
   const addCylF = (mat, x, y, z, d, h) => { let a = cylParts.get(mat); if (!a) cylParts.set(mat, a = []); a.push(x, y, z, d, h); };
   const addDiscF = (mat, x, y, z, rot, d) => { let a = discParts.get(mat); if (!a) discParts.set(mat, a = []); a.push(x, y, z, rot, d); };
   const loc = (x, z, th, lx, lz) => [x + lx * Math.cos(th) + lz * Math.sin(th), z - lx * Math.sin(th) + lz * Math.cos(th)];
   const ok = (x, z, m) => !inBuilding(ctx, x, z, 0.25) && nlscRoofAt(x, z) === 0 && !inCarriageway(ctx, x, z, m) && !inWater(ctx, x, z);
-  const forPts = (arr, fn) => { for (let i = 0; i + 1 < (arr || []).length; i += 2) fn(W.wx(arr[i]), W.wz(arr[i + 1]), i / 2); };
+  const forPts = (arr, fn) => { for (let i = 0; i + 1 < (arr || []).length; i += 2) { const x = W.wx(arr[i]), z = W.wz(arr[i + 1]); if (inSub(x, z)) fn(x, z, i / 2); } };
 
-  forPts(pois.bench, (x, z, k) => {
+  if (detail) forPts(pois.bench, (x, z, k) => {
     if (!ok(x, z, 0.4)) return;
     const y = groundAt(x, z), th = nearPath(ctx, x, z) ?? hash(k * 1.7 + x * 0.01) * 6.283;
     addBoxF(FX.mWood, x, y + 0.45, z, 1.6, 0.06, 0.42, th);
@@ -1061,20 +1068,20 @@ function addFurniture(ctx, data, rds) {
     const [hx, hz] = loc(x, z, th, 0, 0.9); addBoxF(FX.mLamp, hx, y + 5.1, hz, 0.2, 0.09, 0.42, th);
     addObstacleCircle(ctx.owner, x, z, 0.17, 1, y, 5.2); ctx.st.furniture++;
   });
-  forPts(pois.bin, (x, z) => {
+  if (detail) forPts(pois.bin, (x, z) => {
     if (!ok(x, z, 0.35)) return;
     const y = groundAt(x, z);
     addCylF(FX.mGreen, x, y + 0.48, z, 0.42, 0.96); addCylF(FX.mIron, x, y + 0.99, z, 0.48, 0.07);
     addObstacleCircle(ctx.owner, x, z, 0.3, 3, y, 1.0); ctx.st.furniture++;
   });
-  forPts(pois.water, (x, z) => {
+  if (detail) forPts(pois.water, (x, z) => {
     if (!ok(x, z, 0.35)) return;
     const y = groundAt(x, z);
     addCylF(FX.mStone, x, y + 0.42, z, 0.28, 0.84); addBoxF(FX.mStone, x, y + 0.82, z, 0.55, 0.1, 0.42, 0);
     addBoxF(FX.mPoiWater, x, y + 0.87, z, 0.3, 0.02, 0.22, 0);
     addObstacleCircle(ctx.owner, x, z, 0.32, 5, y, 0.9); ctx.st.furniture++;
   });
-  forPts(pois.fountain, (x, z) => {
+  if (detail) forPts(pois.fountain, (x, z) => {
     if (!ok(x, z, 1.9)) return;
     const y = groundAt(x, z);
     addCylF(FX.mStone, x, y + 0.28, z, 3.4, 0.56); addCylF(FX.mPoiWater, x, y + 0.52, z, 3.0, 0.06);
@@ -1084,7 +1091,7 @@ function addFurniture(ctx, data, rds) {
   const rent = pois.rent || [];
   for (let i = 0; i + 2 < rent.length; i += 3) {
     const x = W.wx(rent[i]), z = W.wz(rent[i + 1]);
-    if (!ok(x, z, 1.0)) continue;
+    if (!inSub(x, z) || !ok(x, z, 1.0)) continue;
     const y = groundAt(x, z), th = nearPath(ctx, x, z) ?? ((i / 3) * 2.39996);
     addBoxF(FX.mIron, x, y + 0.035, z, 5.0, 0.07, 1.5, th);
     for (let k = -2; k <= 2; k++) {
@@ -1095,16 +1102,15 @@ function addFurniture(ctx, data, rds) {
     for (const k of [-1.7, 0, 1.7]) { const [cx, cz] = loc(x, z, th, k, 0); addObstacleCircle(ctx.owner, cx, cz, 1.05, 4, y, 0.95); }
     ctx.st.furniture++;
   }
-  addSignalsAndLamps(ctx, rds, addBoxF, addCylF, addDiscF);
 }
 
 // ---------- 主建置 ----------
 const TOTALS = { sectors: 0, buildings: 0, skippedNlsc: 0, arcades: 0, roads: 0, walks: 0, areas: 0, trees: 0, furniture: 0 };
 export function districtTotals() { return { ...TOTALS }; }
 
-export function buildDistrict(scene, owner, data, opts = {}) {
+export function buildSectorBase(scene, owner, data, key) {
   const ctx = {
-    owner, detail: !!opts.detail, fac: makeBuilder(true), prop: makeBuilder(), road: makeBuilder(false, true), walk: makeBuilder(false, true), path: makeBuilder(), marks: makeBuilder(),
+    owner, detail: false, fac: makeBuilder(true), prop: makeBuilder(), road: makeBuilder(false, true), walk: makeBuilder(false, true), path: makeBuilder(), marks: makeBuilder(),
     green: makeBuilder(), water: makeBuilder(),
     roadGrid: new Map(), bldGrid: new Map(), buildings: [], waters: [], parks: [], trees: [], fxBox: new Map(), fxCyl: new Map(), fxDisc: new Map(), modBox: new Map(), nlscFootprints: [],
     st: { buildings: 0, skippedNlsc: 0, arcades: 0, roads: 0, walks: 0, areas: 0, trees: 0, furniture: 0 },
@@ -1218,26 +1224,17 @@ export function buildDistrict(scene, owner, data, opts = {}) {
     ctx.st.areas++;
   }
 
-  // ----- 建築(官方 NLSC 未覆蓋者) -----
-  for (const e of data.buildings || []) addBuilding(ctx, e);
-  // Ring 0:OSM 足跡抑制 NLSC(碰撞改用 OSM 建築含騎樓,shader 遮罩隱藏覆蓋子格的 NLSC)
-  if (ctx.detail && ctx.nlscFootprints.length) {
-    suppressNlsc(owner, ctx.nlscFootprints.map(r => flatRing(r)));
-    const subs = new Set();
-    for (const r of ctx.nlscFootprints) for (const p of r) subs.add(Math.floor(p[0] / 225) + '_' + Math.floor(p[1] / 225));
-    for (const k of subs) { const [sx, sz] = k.split('_').map(Number); setNlscSubHidden(sx * 225 + 1, sz * 225 + 1, true); }
-    ctx.nlscSubKeys = subs;
+// ----- 基礎層:道路/標線/人行道/綠地/水池/號誌路燈,載入後維持不變直到卸載 -----
+  {
+    const boxParts = ctx.fxBox, cylParts = ctx.fxCyl, discParts = ctx.fxDisc;
+    const addBoxF = (mat, x, y, z, sx, sy, sz, rot) => { let a = boxParts.get(mat); if (!a) boxParts.set(mat, a = []); a.push(x, y, z, sx, sy, sz, rot); };
+    const addCylF = (mat, x, y, z, d, h) => { let a = cylParts.get(mat); if (!a) cylParts.set(mat, a = []); a.push(x, y, z, d, h); };
+    const addDiscF = (mat, x, y, z, rot, d) => { let a = discParts.get(mat); if (!a) discParts.set(mat, a = []); a.push(x, y, z, rot, d); };
+    addSignalsAndLamps(ctx, rds, addBoxF, addCylF, addDiscF);
   }
-
-  // ----- 樹木與街道家具 -----
-  addTrees(ctx, data);
-  addFurniture(ctx, data, rds);
-
-  // ----- 建立網格並加入場景 -----
-  const group = new THREE.Group();
-  group.name = 'district_' + owner;
-  group.userData = { owner, nlscSubKeys: ctx.nlscSubKeys || null };
-  const add = m => { if (m) group.add(m); };
+  const baseGroup = new THREE.Group();
+  baseGroup.name = 'district_' + owner;
+  const add = m => { if (m) baseGroup.add(m); };
   add(buildMesh(ctx.road, 'roads', MAT.road));
   add(buildMesh(ctx.walk, 'walks', MAT.walk));
   add(buildMesh(ctx.path, 'paths', MAT.path));
@@ -1249,16 +1246,55 @@ export function buildDistrict(scene, owner, data, opts = {}) {
     geo.setIndex(new THREE.BufferAttribute(new Uint32Array(ctx.water.idx), 1));
     geo.computeVertexNormals();
     const wm = new THREE.Mesh(geo, MAT.water); wm.name = 'water';
-    group.add(wm);
+    baseGroup.add(wm);
   }
+  const addInstanced = (map, geo, stride, set) => {
+    if (!map) return;
+    for (const [mat, arr] of map) {
+      const n = arr.length / stride, m = new THREE.InstancedMesh(geo, mat, n), d = new THREE.Object3D();
+      for (let i = 0; i < n; i++) { const o = i * stride; d.position.set(arr[o], arr[o + 1], arr[o + 2]); set(d, arr, o); d.updateMatrix(); m.setMatrixAt(i, d.matrix); }
+      m.instanceMatrix.needsUpdate = true; baseGroup.add(m);
+    }
+  };
+  addInstanced(ctx.fxBox, FX.unit, 7, (d, a, o) => { d.rotation.set(0, a[o + 6], 0); d.scale.set(a[o + 3], a[o + 4], a[o + 5]); });
+  addInstanced(ctx.fxCyl, FX.cyl, 5, (d, a, o) => { d.rotation.set(0, 0, 0); d.scale.set(a[o + 3], a[o + 4], a[o + 3]); });
+  addInstanced(ctx.fxDisc, FX.disc, 5, (d, a, o) => { d.rotation.set(0, a[o + 3], 0); d.scale.set(a[o + 4], a[o + 4], 1); });
+  baseGroup.traverse(o => { if (o.isMesh || o.isInstancedMesh) o.receiveShadow = true; });
+  scene.add(baseGroup);
+  W.setSectorGlobalVisible(key, true);
+  for (const k of Object.keys(ctx.st)) TOTALS[k] += ctx.st[k];
+  TOTALS.sectors++;
+  return { group: baseGroup, ctx };
+}
+
+// 子格層:建築(依足跡質心歸屬)+ 樹木 + 街道家具,依 ring 決定細節
+export function buildSubLayer(scene, subOwner, data, six, siz, ring, baseCtx) {
+  const ctx = {
+    owner: subOwner, detail: ring === 0, sub: { six, siz },
+    fac: makeBuilder(true), prop: makeBuilder(),
+    roadGrid: baseCtx.roadGrid, bldGrid: baseCtx.bldGrid, buildings: baseCtx.buildings, waters: baseCtx.waters, parks: baseCtx.parks,
+    road: baseCtx.road, walk: baseCtx.walk, path: baseCtx.path, marks: baseCtx.marks, green: baseCtx.green, water: baseCtx.water,
+    trees: [], fxBox: new Map(), fxCyl: new Map(), fxDisc: new Map(), modBox: new Map(), nlscFootprints: [],
+    st: { buildings: 0, skippedNlsc: 0, arcades: 0, roads: 0, walks: 0, areas: 0, trees: 0, furniture: 0 },
+  };
+  for (const e of data.buildings || []) addBuilding(ctx, e);
+  if (ctx.detail && ctx.nlscFootprints.length) suppressNlsc(subOwner, ctx.nlscFootprints.map(r => flatRing(r)));
+  addTrees(ctx, data, six, siz, ring);
+  addFurniture(ctx, data, six, siz, ring);
+  const group = new THREE.Group();
+  group.name = 'district_' + subOwner;
+  group.userData = { owner: subOwner, ring };
+  const add = m => { if (m) group.add(m); };
   add(buildMesh(ctx.fac, 'buildings', MAT.facade));
   add(buildMesh(ctx.prop, 'props', MAT.prop));
-
-  if (ctx.trees.length) {
-    const tr = new THREE.InstancedMesh(FX.trunkGeo, FX.trunk, ctx.trees.length);
-    const lf = new THREE.InstancedMesh(FX.leafGeo, FX.leafMat, ctx.trees.length);
+  // 樹木:依 hi 分兩組 InstancedMesh(Ring 0 高細節、Ring 1 低面數)
+  const hiTrees = ctx.trees.filter(t => t.hi), loTrees = ctx.trees.filter(t => !t.hi);
+  const buildTreeSet = (list, geo) => {
+    if (!list.length) return;
+    const tr = new THREE.InstancedMesh(FX.trunkGeo, FX.trunk, list.length);
+    const lf = new THREE.InstancedMesh(geo, FX.leafMat, list.length);
     const d = new THREE.Object3D();
-    ctx.trees.forEach((t, i) => {
+    list.forEach((t, i) => {
       d.position.set(t.x, t.y, t.z); d.rotation.set(0, t.rot, 0); d.scale.set(t.s, t.s, t.s); d.updateMatrix();
       tr.setMatrixAt(i, d.matrix);
       d.position.set(t.x, t.y + 4.4 * t.s + t.ry * 0.45, t.z); d.rotation.set(0, t.rot, 0); d.scale.set(t.rx, t.ry, t.rx); d.updateMatrix();
@@ -1268,6 +1304,22 @@ export function buildDistrict(scene, owner, data, opts = {}) {
     tr.instanceMatrix.needsUpdate = true; lf.instanceMatrix.needsUpdate = true;
     tr.castShadow = true; lf.castShadow = true;
     group.add(tr, lf);
+  };
+  if (hiTrees.length || loTrees.length) {
+    // 樹幹共用一組即可;葉簇依 hi 分組
+    const tr = new THREE.InstancedMesh(FX.trunkGeo, FX.trunk, ctx.trees.length);
+    const d = new THREE.Object3D();
+    ctx.trees.forEach((t, i) => { d.position.set(t.x, t.y, t.z); d.rotation.set(0, t.rot, 0); d.scale.set(t.s, t.s, t.s); d.updateMatrix(); tr.setMatrixAt(i, d.matrix); });
+    tr.name = 'tree_trunks'; tr.instanceMatrix.needsUpdate = true; tr.castShadow = true;
+    group.add(tr);
+    const addLeafSet = (list, geo) => {
+      if (!list.length) return;
+      const lf = new THREE.InstancedMesh(geo, FX.leafMat, list.length);
+      list.forEach((t, i) => { d.position.set(t.x, t.y + 4.4 * t.s + t.ry * 0.45, t.z); d.rotation.set(0, t.rot, 0); d.scale.set(t.rx, t.ry, t.rx); d.updateMatrix(); lf.setMatrixAt(i, d.matrix); });
+      lf.name = 'tree_leaves'; lf.instanceMatrix.needsUpdate = true; lf.castShadow = true;
+      group.add(lf);
+    };
+    addLeafSet(hiTrees, FX.leafGeoHi); addLeafSet(loTrees, FX.leafGeoLo);
   }
   const addInstanced = (map, geo, stride, set) => {
     if (!map) return;
@@ -1281,9 +1333,7 @@ export function buildDistrict(scene, owner, data, opts = {}) {
   addInstanced(ctx.fxCyl, FX.cyl, 5, (d, a, o) => { d.rotation.set(0, 0, 0); d.scale.set(a[o + 3], a[o + 4], a[o + 3]); });
   addInstanced(ctx.fxDisc, FX.disc, 5, (d, a, o) => { d.rotation.set(0, a[o + 3], 0); d.scale.set(a[o + 4], a[o + 4], 1); });
   addInstanced(ctx.modBox, FX.unit, 7, (d, a, o) => { d.rotation.set(0, a[o + 6], 0); d.scale.set(a[o + 3], a[o + 4], a[o + 5]); });
-
   scene.add(group);
-  // 陰影:建築/樹木投射,路面/綠地/標線接收
   group.traverse(o => {
     if (o.isMesh || o.isInstancedMesh) {
       if (o.name === 'buildings' || o.name === 'props' || o.name === 'tree_trunks' || o.name === 'tree_leaves') o.castShadow = true;
@@ -1291,16 +1341,15 @@ export function buildDistrict(scene, owner, data, opts = {}) {
     }
   });
   for (const k of Object.keys(ctx.st)) TOTALS[k] += ctx.st[k];
-  TOTALS.sectors++;
   return { group, stats: ctx.st };
 }
 
-// 卸載街廓:移除場景物件並釋放該街廓自己的幾何(共用材質與 Instanced 基礎幾何保留)
-export function disposeDistrict(group) {
+// 卸載子格層:完整釋放該 sub 的幾何與物理資料,並解除 NLSC 抑制
+export function disposeSubLayer(group) {
   if (!group) return;
-  if (group.userData && group.userData.nlscSubKeys) {
+  if (group.userData && group.userData.owner) {
     unsuppressNlsc(group.userData.owner);
-    for (const k of group.userData.nlscSubKeys) { const [sx, sz] = k.split('_').map(Number); setNlscSubHidden(sx * 225 + 1, sz * 225 + 1, false); }
+    unregisterOwner(group.userData.owner);
   }
   group.traverse(o => {
     if (o.isInstancedMesh) o.dispose();
@@ -1308,4 +1357,37 @@ export function disposeDistrict(group) {
   });
   if (group.parent) group.parent.remove(group);
   group.clear();
+}
+
+// 卸載街廓基礎層
+export function disposeDistrict(group) {
+  if (!group) return;
+  group.traverse(o => {
+    if (o.isInstancedMesh) o.dispose();
+    else if (o.isMesh && o.geometry) o.geometry.dispose();
+  });
+  if (group.parent) group.parent.remove(group);
+  group.clear();
+}
+
+// 900 m 街廓:基礎層 + 16 個 225 m 子格層(依玩家距離初判 ring)
+const subDistOf = (x, z, six, siz) => Math.hypot(Math.max(six * 225 - x, 0, x - (six + 1) * 225), Math.max(siz * 225 - z, 0, z - (siz + 1) * 225));
+export function buildSector(scene, owner, data, px, pz, key) {
+  if (!data) console.warn('buildSector: data undefined for', key);
+  const [ix, iz] = key.split('_').map(Number);
+  const base = buildSectorBase(scene, owner, data, key);
+  const subs = new Map();
+  for (let sx = 0; sx < 4; sx++) for (let sz = 0; sz < 4; sz++) {
+    const six = ix * 4 + sx, siz = iz * 4 + sz;
+    const ring = subDistOf(px, pz, six, siz) <= 250 ? 0 : 1;
+    const built = buildSubLayer(scene, 'sub_' + six + '_' + siz, data, six, siz, ring, base.ctx);
+    subs.set(six + '_' + siz, { group: built.group, ring, owner: 'sub_' + six + '_' + siz, stats: built.stats });
+  }
+  return { baseGroup: base.group, subs, baseCtx: base.ctx };
+}
+
+// 子格升降級:只清除並重建該 sub 層
+export function rebuildSubLayer(scene, subOwner, data, six, siz, ring, baseCtx, oldGroup) {
+  disposeSubLayer(oldGroup);
+  return buildSubLayer(scene, subOwner, data, six, siz, ring, baseCtx);
 }

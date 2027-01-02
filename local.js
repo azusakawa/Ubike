@@ -40,6 +40,11 @@ export function unsuppressNlsc(owner) {
     if (keep.length) nlscSuppCells.set(k, keep); else nlscSuppCells.delete(k);
   }
 }
+export function getNlscSuppressions() {
+  const out = [];
+  for (const rings of nlscSupp.values()) for (const r of rings) out.push(r);
+  return out;
+}
 function nlscSuppressed(x, z) {
   const list = nlscSuppCells.get(cellOf(x, z));
   if (!list) return false;

@@ -95,7 +95,8 @@ import * as THREE from 'three';
 import * as W from './world.js';
 import { loadBuildings } from './nlsc-buildings.js';
 import { groundAt, resolveMove, cameraBlocked, physicsStats } from './local.js';
-import { initSectors, updateSectors, sectorStatus } from './sectors.js';
+import { initSectors, updateSectors, sectorStatus, sectorStats } from './sectors.js';
+import { nlscMaskStats } from './nlsc-buildings.js';
 import { districtTotals } from './district.js';
 import { tickWater, setMaxAnisotropy } from './surfaces.js';
 import { buildMapBase, loadStreetMap, drawMini, createBigMap } from './map.js';
@@ -386,7 +387,19 @@ function updateNav() {
   else navEl.style.display = 'none';
 }
 
-// 測試/除錯用:讀取玩家狀態、傳送到指定經緯度(不影響遊戲邏輯)
+// 效能監測:glRenderer / draw call / 三角形 / 幾何與貼圖數 / 子格環數 / 遮罩重繪 / 街廓與渲染耗時
+let renderMs = 0;
+window.__perfStats = () => {
+  const gl = renderer.getContext();
+  const ext = gl.getExtension('WEBGL_debug_renderer_info');
+  const info = renderer.info;
+  return {
+    glRenderer: ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
+    calls: info.render.calls, triangles: info.render.triangles,
+    geometries: info.memory.geometries, textures: info.memory.textures,
+    ...sectorStats(), maskRedraws: nlscMaskStats().maskRedraws, renderMs: +renderMs.toFixed(2),
+  };
+};
 window.__ubike = {
   get: () => ({ px, pz, py: bike.position.y, rx: bike.rotation.x, ry: bike.rotation.y, rz: bike.rotation.z, speed, heading, cam: camera.position.toArray() }),
   go: (lon, lat, h) => { px = W.wx(lon); pz = W.wz(lat); if (h !== undefined) heading = h; speed = 0; snapCam = true; },
@@ -504,7 +517,9 @@ function animate() {
   speedEl.textContent = `${(realDs / dt * 3.6).toFixed(0)} km/h · ${(tripM / 1000).toFixed(2)} km`;
   updateNav();
   drawMini(miniCanvas, mapState());
+  const renderT0 = performance.now();
   renderer.render(scene, camera);
+  renderMs = performance.now() - renderT0;
 }
 
 addEventListener('resize', () => {

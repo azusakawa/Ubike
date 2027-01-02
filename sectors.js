@@ -2,7 +2,8 @@
 //   起點 3×3 預烘種子(mapdata/sectors) + 其餘以 Overpass 執行期抓取(IndexedDB 快取),
 //   玩家 1.3 km 內排隊載入、超過 2.9 km 卸載;一次一個請求,端點依序備援,失敗退避重試
 import * as W from './world.js';
-import { buildDistrict, disposeDistrict, ROAD_CLASSES as RUNTIME_RC, AREA_KINDS as RUNTIME_AK } from './district.js';
+import { buildSector, disposeDistrict, disposeSubLayer, rebuildSubLayer, ROAD_CLASSES as RUNTIME_RC, AREA_KINDS as RUNTIME_AK } from './district.js';
+import { redrawNlscMask } from './nlsc-buildings.js';
 import { unregisterOwner } from './local.js';
 
 export const SECTOR = 900;
@@ -27,6 +28,8 @@ if (RUNTIME_RC.join() !== ROAD_CLASSES.join() || RUNTIME_AK.join() !== AREA_KIND
 let scene = null, seedKeys = null, paused = false;
 let queue = [], busyRec = null, manifestPromise = null, dbPromise = null, obsText = '';
 let playerX = 0, playerZ = 0;
+let maskDirty = true, lastMaskX = 0, lastMaskZ = 0;
+let sectorMs = 0;
 const sectors = new Map(); // key -> { key, ix, iz, state, dist, group, owner, stats, tries, retryAt, lastErr, detail, subs: Map<subKey, ring> }
 
 // ---------- IndexedDB 快取 ----------
@@ -351,13 +354,16 @@ async function runSector(rec, allowNet) {
     }
     if (rec.dist > UNLOAD_R || !scene) { if (fromNet) idbPut(rec.key, data); sectors.delete(rec.key); return; }
     rec.state = 'building';
-    const owner = 'sector_' + rec.key;
-    const detail = sectorHasRing0(rec, playerX, playerZ);
-    const { group, stats } = buildDistrict(scene, owner, data, { detail });
-    rec.group = group; rec.owner = owner; rec.stats = stats; rec.state = 'ready'; rec.tries = 0; rec.lastErr = null; rec.detail = detail; rec.data = data;
+    const owner = 'sec_' + rec.key;
+    const built = buildSector(scene, owner, data, playerX, playerZ, rec.key);
+    rec.baseGroup = built.baseGroup; rec.subs = built.subs; rec.baseCtx = built.baseCtx; rec.data = data;
+    rec.group = built.baseGroup; rec.owner = owner; rec.state = 'ready'; rec.tries = 0; rec.lastErr = null;
     W.setSectorGlobalVisible(rec.key, true); // 街廓接管後隱藏全域粗略公路/湖面(單一真相來源)
+    maskDirty = true;
     if (fromNet) idbPut(rec.key, data);
-    console.log(`sector ${rec.key}: bld ${stats.buildings} (nlsc-overlap skipped ${stats.skippedNlsc}, arcade ${stats.arcades}) roads ${stats.roads} (sidewalk ${stats.walks}) areas ${stats.areas} trees ${stats.trees} furniture ${stats.furniture}` + (fromNet ? ' [Overpass]' : ''));
+    const tot = { buildings: 0, skippedNlsc: 0, arcades: 0, roads: 0, walks: 0, areas: 0, trees: 0, furniture: 0 };
+    for (const s of built.subs.values()) for (const k of Object.keys(tot)) tot[k] += s.stats[k] || 0;
+    console.log(`sector ${rec.key}: base roads areas + ${built.subs.size} subs (ring0 ${[...built.subs.values()].filter(s => s.ring === 0).length})` + (fromNet ? ' [Overpass]' : ''));
   } catch (e) {
     rec.state = 'failed'; rec.tries = (rec.tries || 0) + 1; rec.lastErr = String((e && e.message) || e);
     rec.retryAt = performance.now() + Math.min(90000, 15000 * rec.tries);
@@ -386,6 +392,7 @@ function setHud(readyNear, needNear, loadingNear, failedNear) {
 // 每幀呼叫:排入 1.3 km 內缺少的街廓、卸載 2.9 km 外的街廓、更新 HUD 並啟動下一個抓取
 export function updateSectors(x, z) {
   if (!scene || !seedKeys) return;
+  const t0 = performance.now();
   playerX = x; playerZ = z;
   const now = performance.now();
   // 需要的範圍
@@ -412,9 +419,11 @@ export function updateSectors(x, z) {
     if (rec === busyRec) continue;
     if (rec.state === 'ready') {
       W.setSectorGlobalVisible(rec.key, false); // 卸載前先顯示全域公路/湖面,避免空窗
+      for (const sub of rec.subs.values()) disposeSubLayer(sub.group);
       unregisterOwner(rec.owner);
-      disposeDistrict(rec.group);
+      disposeDistrict(rec.baseGroup);
       sectors.delete(rec.key);
+      maskDirty = true;
     } else if (rec.state !== 'working' && rec.state !== 'fetching' && rec.state !== 'building') {
       if (rec.state === 'queued') queue = queue.filter(r => r !== rec);
       sectors.delete(rec.key);
@@ -428,17 +437,25 @@ export function updateSectors(x, z) {
       return false;
     });
   }
-  // 三環子格評估:已載入街廓的子格進 Ring 0 時升級為高細節
+  // 三環子格狀態機:中心距 <=250 m 升級 ring0、>310 m 降級 ring1;每幀最多重建 1 個子格(離玩家最近者優先)
+  let best = null, bestD = Infinity;
   for (const rec of sectors.values()) {
-    if (rec.state !== 'ready') continue;
-    let ring0 = false;
-    for (let sx = 0; sx < 4; sx++) for (let sz = 0; sz < 4; sz++) {
-      const d = subDist(x, z, rec.ix * 4 + sx, rec.iz * 4 + sz);
-      rec.subs.set(rec.ix * 4 + sx + '_' + (rec.iz * 4 + sz), d < RING0_R ? 0 : d < RING1_R ? 1 : 2);
-      if (d < RING0_R) ring0 = true;
+    if (rec.state !== 'ready' || !rec.subs) continue;
+    for (const [k, sub] of rec.subs) {
+      const [six, siz] = k.split('_').map(Number);
+      const d = subDist(x, z, six, siz);
+      const want = d <= 250 ? 0 : d > 310 ? 1 : sub.ring;
+      if (want !== sub.ring && d < bestD) { best = { rec, k, sub, want, six, siz, d }; bestD = d; }
     }
-    if (ring0 && !rec.detail) upgradeSector(rec);
   }
+  if (best) {
+    const { group } = rebuildSubLayer(scene, best.sub.owner, best.rec.data, best.six, best.siz, best.want, best.rec.baseCtx, best.sub.group);
+    best.sub.group = group; best.sub.ring = best.want;
+    maskDirty = true;
+  }
+  // 玩家移動超過 120 m(相對遮罩中心)時重繪遮罩;子格升降級/載入/卸載亦標記
+  if (Math.hypot(x - lastMaskX, z - lastMaskZ) > 120) maskDirty = true;
+  if (maskDirty) { redrawNlscMask(x, z); lastMaskX = x; lastMaskZ = z; maskDirty = false; }
   let need = 0, ready = 0, loading = 0, failed = 0;
   for (const rec of sectors.values()) {
     if (rec.dist >= LOAD_R) continue;
@@ -449,6 +466,7 @@ export function updateSectors(x, z) {
   }
   setHud(ready, need, loading, failed);
   pump();
+  sectorMs = performance.now() - t0;
 }
 
 // 啟動:讀取種子清單、預載 1.3 km 內可離線載入的預烘街廓(不卡網路),再開放排隊抓取
@@ -471,6 +489,14 @@ export async function initSectors(sc, x, z) {
   updateSectors(x, z);
 }
 
+export function sectorStats() {
+  let ring0Subs = 0, ring1Subs = 0;
+  for (const rec of sectors.values()) {
+    if (!rec.subs) continue;
+    for (const sub of rec.subs.values()) { if (sub.ring === 0) ring0Subs++; else ring1Subs++; }
+  }
+  return { ring0Subs, ring1Subs, sectorMs };
+}
 export function sectorStatus() {
   const near = [...sectors.values()].filter(r => r.dist < LOAD_R);
   const cur = near.map(r => ({ key: r.key, state: r.state, dist: Math.round(r.dist), err: r.lastErr || null, stats: r.stats || null }));
