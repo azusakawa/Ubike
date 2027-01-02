@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>Sculta 資產預覽 (Ring 0)</title>
+<style>
+  body { margin: 0; font-family: system-ui, sans-serif; background: #1a1d22; color: #e8e8e8; }
+  #app { display: flex; gap: 12px; padding: 12px; }
+  canvas { background: #2a2e35; border-radius: 8px; }
+  .panel { width: 320px; }
+  .card { background: #242830; border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; }
+  button { margin: 4px 4px 4px 0; padding: 6px 10px; border-radius: 6px; border: 0; background: #3a4150; color: #fff; cursor: pointer; }
+  button.active { background: #4a90d9; }
+  pre { white-space: pre-wrap; word-break: break-all; font-size: 12px; color: #9fd; }
+</style>
+</head>
+<body>
+<div id="app">
+  <canvas id="gl" width="640" height="480"></canvas>
+  <div class="panel">
+    <div class="card">
+      <h3>Sculta 資產預覽</h3>
+      <p>用專案既有 <code>vendor/loaders/GLTFLoader</code> 載入 <code>.glb</code>，PBR 光照（Hemisphere + Directional + ACES）。</p>
+      <div id="assetButtons"></div>
+      <p id="info"></p>
+    </div>
+    <div class="card">
+      <h3>inspect 實測</h3>
+      <pre id="inspectOut"></pre>
+    </div>
+  </div>
+</div>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three.module.js", "three/addons/": "../vendor/loaders/" } }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from '../vendor/loaders/GLTFLoader.js';
+
+const manifest = await (await fetch('sculta/manifest.json')).json();
+const canvas = document.getElementById('gl');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x2a2e35);
+const camera = new THREE.PerspectiveCamera(45, 640 / 480, 0.1, 100);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x556b2f, 0.7));
+const sun = new THREE.DirectionalLight(0xfff2d0, 1.6);
+sun.position.set(2, 4, 2);
+sun.castShadow = true;
+scene.add(sun, sun.target);
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(10, 10),
+  new THREE.MeshStandardMaterial({ color: 0x3a3f45, roughness: 0.95 })
+);
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+let current = null;
+const loader = new GLTFLoader();
+const buttonsEl = document.getElementById('assetButtons');
+for (const a of manifest.assets) {
+  const b = document.createElement('button');
+  b.textContent = a.id;
+  b.onclick = () => loadAsset(a, b);
+  buttonsEl.appendChild(b);
+}
+async function loadAsset(a, btn) {
+  if (current) scene.remove(current);
+  const gltf = await loader.loadAsync(a.file);
+  current = gltf.scene;
+  // 依原點規則定位: floor 物件 minY=0 直接放地面; wall 物件背面貼牆 (此處置於地面展示)
+  current.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+  scene.add(current);
+  // 相機對準資產包圍盒
+  const box = new THREE.Box3().setFromObject(current);
+  const c = box.getCenter(new THREE.Vector3());
+  const size = box.getSize(new THREE.Vector3());
+  camera.position.set(c.x + size.x * 0.8, c.y + size.y * 0.8, c.z - size.z * 1.2); // 兩件正面皆朝 -Z, 相機置於正面側
+  camera.lookAt(c);
+  document.getElementById('inspectOut').textContent =
+    `id: ${a.id}\nkind: ${a.kind}\norigin: ${a.origin}\nfacing: ${a.facing}\ntriangles: ${a.triangles}\nmaterials: ${a.materials}\nbbox (Y-up, minXYZ..maxXYZ): ${JSON.stringify(a.bbox)}`;
+  document.querySelectorAll('#assetButtons button').forEach(x => x.classList.remove('active'));
+  btn.classList.add('active');
+}
+const first = manifest.assets[0];
+if (first) loadAsset(first, buttonsEl.firstChild);
+renderer.setAnimationLoop(() => renderer.render(scene, camera));
+</script>
+</body>
+</html>

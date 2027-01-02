@@ -1,0 +1,18 @@
+﻿# Canary 2: 公園長椅 (floor object, Z-up, 原點: 底面中心 minZ=0)
+# 尺寸: 長 1.8 (X) x 深 0.45 (Y) x 高 0.45 (Z), 材質槽位 <= 3
+# 座板: 2 條木條 (前後)
+slat_f = box(1.8, 0.12, 0.04, at=(0, 0.16, 0.43))
+slat_f = slat_f | mat("wood", color=(0.55, 0.38, 0.22), metallic=0.0, roughness=0.75)
+slat_b = box(1.8, 0.12, 0.04, at=(0, -0.16, 0.43))
+slat_b = slat_b | mat("wood", color=(0.52, 0.36, 0.21), metallic=0.0, roughness=0.75)
+# 靠背: 1 條木條, 傾斜 12 度
+back = box(1.8, 0.12, 0.04)
+back = back | mat("wood", color=(0.52, 0.36, 0.21), metallic=0.0, roughness=0.75)
+back = back | rot(12, 0, 0)
+back = back | move(0, -0.20, 0.55)
+# 腳架: 兩組 U 型金屬架 (簡化為 L 型支架)
+legs = [box(0.05, 0.05, 0.43, at=(s, 0.20, 0.215)) for s in [-0.8, 0.8]]
+legs_b = [box(0.05, 0.05, 0.43, at=(s, -0.20, 0.215)) for s in [-0.8, 0.8]]
+braces = [box(0.05, 0.40, 0.05, at=(s, 0, 0.10)) for s in [-0.8, 0.8]]
+legs = [p | mat("iron", color=(0.22, 0.23, 0.25), metallic=0.6, roughness=0.4) for p in legs + legs_b + braces]
+result = union([slat_f, slat_b, back] + legs)

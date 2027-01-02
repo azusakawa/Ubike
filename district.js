@@ -138,9 +138,9 @@ const FX = (() => {
 })();
 
 // ---------- 幾何小工具 ----------
-function makeBuilder(meta, lat) { return { pos: [], col: [], idx: [], meta: meta ? [] : null, lat: lat ? [] : null, uv: [] }; }
+function makeBuilder(meta, lat) { return { pos: [], col: [], idx: [], meta: meta ? [] : null, lat: lat ? [] : null, uv: [], aSubId: [] }; }
 function vert(B, x, y, z, c, m) {
-  B.pos.push(x, y, z); B.col.push(c[0], c[1], c[2]); B.uv.push(0, 0);
+  B.pos.push(x, y, z); B.col.push(c[0], c[1], c[2]); B.uv.push(0, 0); B.aSubId.push(B.subId ?? 0);
   if (B.meta) { if (m) B.meta.push(m[0], m[1], m[2]); else B.meta.push(0, 0, 0); }
   if (B.lat) B.lat.push(999);
   return B.pos.length / 3 - 1;
@@ -153,6 +153,7 @@ function buildMesh(B, name, material) {
   if (B.meta) geo.setAttribute('aMeta', new THREE.Float32BufferAttribute(B.meta, 3));
   if (B.lat) geo.setAttribute('aLat', new THREE.Float32BufferAttribute(B.lat, 1));
   if (B.uv && B.uv.length) geo.setAttribute('uv', new THREE.Float32BufferAttribute(B.uv, 2));
+  if (B.aSubId && B.aSubId.length) geo.setAttribute('aSubId', new THREE.Float32BufferAttribute(B.aSubId, 1));
   geo.setIndex(new THREE.BufferAttribute(new Uint32Array(B.idx), 1));
   geo.computeVertexNormals();
   const mesh = new THREE.Mesh(geo, material);
@@ -1370,24 +1371,146 @@ export function disposeDistrict(group) {
   group.clear();
 }
 
-// 900 m 街廓:基礎層 + 16 個 225 m 子格層(依玩家距離初判 ring)
-const subDistOf = (x, z, six, siz) => Math.hypot(Math.max(six * 225 - x, 0, x - (six + 1) * 225), Math.max(siz * 225 - z, 0, z - (siz + 1) * 225));
+// 900 m 街廓:基礎層 + Ring 0 子格獨立群組 + Ring 1 子格合併批次
+const subDistOf = (x, z, six, siz) => Math.hypot(x - (six * 225 + 112.5), z - (siz * 225 + 112.5));
 export function buildSector(scene, owner, data, px, pz, key) {
-  if (!data) console.warn('buildSector: data undefined for', key);
   const [ix, iz] = key.split('_').map(Number);
   const base = buildSectorBase(scene, owner, data, key);
   const subs = new Map();
+  const ring1Batch = { fac: makeBuilder(true), prop: makeBuilder(), trees: [], ranges: new Map(), fxBox: new Map(), fxCyl: new Map(), fxDisc: new Map(), modBox: new Map() };
   for (let sx = 0; sx < 4; sx++) for (let sz = 0; sz < 4; sz++) {
     const six = ix * 4 + sx, siz = iz * 4 + sz;
     const ring = subDistOf(px, pz, six, siz) <= 250 ? 0 : 1;
-    const built = buildSubLayer(scene, 'sub_' + six + '_' + siz, data, six, siz, ring, base.ctx);
-    subs.set(six + '_' + siz, { group: built.group, ring, owner: 'sub_' + six + '_' + siz, stats: built.stats });
+    if (ring === 0) {
+      const built = buildSubLayer(scene, 'sub_' + six + '_' + siz, data, six, siz, ring, base.ctx);
+      subs.set(six + '_' + siz, { group: built.group, ring, owner: 'sub_' + six + '_' + siz, stats: built.stats });
+    } else {
+      buildRing1Sub(base.ctx, data, six, siz, ring1Batch);
+      subs.set(six + '_' + siz, { group: null, ring, owner: 'sub_' + six + '_' + siz, stats: null, batch: true });
+    }
   }
-  return { baseGroup: base.group, subs, baseCtx: base.ctx };
+  const ring1Group = finishRing1Batch(scene, ring1Batch);
+  scene.add(ring1Group);
+  return { baseGroup: base.group, subs, baseCtx: base.ctx, ring1: ring1Group.userData.ring1 };
+}
+
+// Ring 1 子格累積進合併批次:建築(帶 aSubId)+ 樹木(記錄 [start, count] 區間)
+function buildRing1Sub(baseCtx, data, six, siz, batch) {
+  const ctx = {
+    owner: 'sub_' + six + '_' + siz, detail: false, sub: { six, siz },
+    fac: batch.fac, prop: batch.prop,
+    roadGrid: baseCtx.roadGrid, bldGrid: baseCtx.bldGrid, buildings: baseCtx.buildings, waters: baseCtx.waters, parks: baseCtx.parks,
+    road: baseCtx.road, walk: baseCtx.walk, path: baseCtx.path, marks: baseCtx.marks, green: baseCtx.green, water: baseCtx.water,
+    trees: [], fxBox: new Map(), fxCyl: new Map(), fxDisc: new Map(), modBox: new Map(), nlscFootprints: [],
+    st: { buildings: 0, skippedNlsc: 0, arcades: 0, roads: 0, walks: 0, areas: 0, trees: 0, furniture: 0 },
+  };
+  batch.fac.subId = sxSubIndex(six, siz); batch.prop.subId = sxSubIndex(six, siz);
+  for (const e of data.buildings || []) addBuilding(ctx, e);
+  const treeStart = batch.trees.length;
+  addTrees(ctx, data, six, siz, 1);
+  batch.trees.push(...ctx.trees);
+  batch.ranges.set(six + '_' + siz, { start: treeStart, count: ctx.trees.length, trees: ctx.trees });
+  addFurniture(ctx, data, six, siz, 1);
+  for (const [k, v] of ctx.fxBox) { let a = batch.fxBox.get(k); if (!a) batch.fxBox.set(k, a = []); a.push(...v); }
+  for (const [k, v] of ctx.fxCyl) { let a = batch.fxCyl.get(k); if (!a) batch.fxCyl.set(k, a = []); a.push(...v); }
+  for (const [k, v] of ctx.fxDisc) { let a = batch.fxDisc.get(k); if (!a) batch.fxDisc.set(k, a = []); a.push(...v); }
+  for (const [k, v] of ctx.modBox) { let a = batch.modBox.get(k); if (!a) batch.modBox.set(k, a = []); a.push(...v); }
+  for (const k of Object.keys(ctx.st)) TOTALS[k] += ctx.st[k];
+}
+const sxSubIndex = (six, siz) => ((six % 4) * 4 + (siz % 4));
+// 合併批次完成:fac/prop 帶 aSubId 材質 + 樹木 InstancedMesh(記錄每子格區間)
+function finishRing1Batch(scene, batch) {
+  const group = new THREE.Group();
+  group.name = 'ring1_batch';
+  const facMat = facadeMaterial({ vertexColors: true, side: THREE.DoubleSide, key: 'ring1', meta: true, subId: true });
+  const propMat = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.85, metalness: 0.0 });
+  propMat.onBeforeCompile = shader => {
+    propMat.userData.shaders = propMat.userData.shaders || [];
+    propMat.userData.shaders.push(shader);
+    shader.vertexShader = 'attribute float aSubId;\nvarying float vSubId;\n' + shader.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\n  vSubId = aSubId;');
+    shader.fragmentShader = 'uniform float uSubHidden[16];\nvarying float vSubId;\n' + shader.fragmentShader.replace('#include <color_fragment>', '#include <color_fragment>\n    if (uSubHidden[int(vSubId)] > 0.5) discard;');
+  };
+  propMat.userData.shaders = [];
+  const add = m => { if (m) group.add(m); };
+  add(buildMesh(batch.fac, 'ring1_buildings', facMat));
+  add(buildMesh(batch.prop, 'ring1_props', propMat));
+  // 樹木:單一 trunk + leaf InstancedMesh(leafGeoLo)
+  const trunkMesh = new THREE.InstancedMesh(FX.trunkGeo, FX.trunk, batch.trees.length);
+  const leafMesh = new THREE.InstancedMesh(FX.leafGeoLo, FX.leafMat, batch.trees.length);
+  const d = new THREE.Object3D();
+  batch.trees.forEach((t, i) => {
+    d.position.set(t.x, t.y, t.z); d.rotation.set(0, t.rot, 0); d.scale.set(t.s, t.s, t.s); d.updateMatrix();
+    trunkMesh.setMatrixAt(i, d.matrix);
+    d.position.set(t.x, t.y + 4.4 * t.s + t.ry * 0.45, t.z); d.rotation.set(0, t.rot, 0); d.scale.set(t.rx, t.ry, t.rx); d.updateMatrix();
+    leafMesh.setMatrixAt(i, d.matrix);
+  });
+  trunkMesh.name = 'ring1_trunks'; leafMesh.name = 'ring1_leaves';
+  trunkMesh.instanceMatrix.needsUpdate = true; leafMesh.instanceMatrix.needsUpdate = true;
+  trunkMesh.castShadow = true; leafMesh.castShadow = true;
+  group.add(trunkMesh, leafMesh);
+  const addInstanced = (map, geo, stride, set) => {
+    if (!map) return;
+    for (const [mat, arr] of map) {
+      const n = arr.length / stride, m = new THREE.InstancedMesh(geo, mat, n), dd = new THREE.Object3D();
+      for (let i = 0; i < n; i++) { const o = i * stride; dd.position.set(arr[o], arr[o + 1], arr[o + 2]); set(dd, arr, o); dd.updateMatrix(); m.setMatrixAt(i, dd.matrix); }
+      m.instanceMatrix.needsUpdate = true; group.add(m);
+    }
+  };
+  addInstanced(batch.fxBox, FX.unit, 7, (dd, a, o) => { dd.rotation.set(0, a[o + 6], 0); dd.scale.set(a[o + 3], a[o + 4], a[o + 5]); });
+  addInstanced(batch.fxCyl, FX.cyl, 5, (dd, a, o) => { dd.rotation.set(0, 0, 0); dd.scale.set(a[o + 3], a[o + 4], a[o + 3]); });
+  addInstanced(batch.fxDisc, FX.disc, 5, (dd, a, o) => { dd.rotation.set(0, a[o + 3], 0); dd.scale.set(a[o + 4], a[o + 4], 1); });
+  addInstanced(batch.modBox, FX.unit, 7, (dd, a, o) => { dd.rotation.set(0, a[o + 6], 0); dd.scale.set(a[o + 3], a[o + 4], a[o + 5]); });
+  group.traverse(o => { if (o.isMesh || o.isInstancedMesh) o.receiveShadow = true; });
+  group.userData.ring1 = { facMat, propMat, trunkMesh, leafMesh, ranges: batch.ranges, trees: batch.trees };
+  return group;
 }
 
 // 子格升降級:只清除並重建該 sub 層
-export function rebuildSubLayer(scene, subOwner, data, six, siz, ring, baseCtx, oldGroup) {
-  disposeSubLayer(oldGroup);
-  return buildSubLayer(scene, subOwner, data, six, siz, ring, baseCtx);
+// ring1→ring0:隱藏合併批次的該子格建築與樹木,並建獨立高細節子格群組
+// ring0→ring1:卸載高細節子格群組,恢復合併批次該子格的建築與樹木
+export function rebuildSub(rec, scene, subOwner, data, six, siz, ring, oldGroup) {
+  const subIdx = sxSubIndex(six, siz);
+  if (oldGroup) disposeSubLayer(oldGroup);
+  if (ring === 0) {
+    // 隱藏合併批次對應子格的建築
+    if (rec.ring1) {
+      for (const mat of [rec.ring1.facMat, rec.ring1.propMat]) {
+        for (const sh of mat.userData.shaders || []) sh.uniforms.uSubHidden.value[subIdx] = 1;
+      }
+      // 樹木實例矩陣縮放歸零
+      const rg = rec.ring1.ranges.get(six + '_' + siz);
+      if (rg) {
+        const d = new THREE.Object3D();
+        d.scale.set(0, 0, 0);
+        for (let i = rg.start; i < rg.start + rg.count; i++) {
+          d.position.set(0, 0, 0); d.rotation.set(0, 0, 0); d.updateMatrix();
+          rec.ring1.trunkMesh.setMatrixAt(i, d.matrix);
+          rec.ring1.leafMesh.setMatrixAt(i, d.matrix);
+        }
+        rec.ring1.trunkMesh.instanceMatrix.needsUpdate = true;
+        rec.ring1.leafMesh.instanceMatrix.needsUpdate = true;
+      }
+    }
+    return buildSubLayer(scene, subOwner, data, six, siz, ring, rec.baseCtx).group;
+  }
+  // 降級為 ring1:恢復合併批次
+  if (rec.ring1) {
+    for (const mat of [rec.ring1.facMat, rec.ring1.propMat]) {
+      for (const sh of mat.userData.shaders || []) sh.uniforms.uSubHidden.value[subIdx] = 0;
+    }
+    const rg = rec.ring1.ranges.get(six + '_' + siz);
+    if (rg) {
+      const d = new THREE.Object3D();
+      for (let i = 0; i < rg.count; i++) {
+        const t = rg.trees[i];
+        d.position.set(t.x, t.y, t.z); d.rotation.set(0, t.rot, 0); d.scale.set(t.s, t.s, t.s); d.updateMatrix();
+        rec.ring1.trunkMesh.setMatrixAt(rg.start + i, d.matrix);
+        d.position.set(t.x, t.y + 4.4 * t.s + t.ry * 0.45, t.z); d.rotation.set(0, t.rot, 0); d.scale.set(t.rx, t.ry, t.rx); d.updateMatrix();
+        rec.ring1.leafMesh.setMatrixAt(rg.start + i, d.matrix);
+      }
+      rec.ring1.trunkMesh.instanceMatrix.needsUpdate = true;
+      rec.ring1.leafMesh.instanceMatrix.needsUpdate = true;
+    }
+  }
+  return null;
 }

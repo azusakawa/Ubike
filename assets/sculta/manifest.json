@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "note": "Sculta 離線資產庫 (Y-up, 1 unit = 1 m)。來源 .sculta 在 src/，匯出 .glb 在 glb/，預覽圖在 preview/。",
+  "assets": [
+    {
+      "id": "ac_outdoor_unit",
+      "name": "冷氣室外機",
+      "kind": "wall",
+      "origin": "back-center-z0",
+      "facing": "-Z",
+      "file": "sculta/glb/ac_outdoor_unit.glb",
+      "source": "sculta/src/ac_outdoor_unit.sculta",
+      "preview": "sculta/preview/ac_outdoor_unit.png",
+      "triangles": 232,
+      "materials": 3,
+      "bbox": [-0.4, 0, -0.45, 0.4, 0.53, 0],
+      "bbox_note": "Y-up inspect: minXYZ..maxXYZ",
+      "gap_filled": "district.js 目前以單一 box 呈現冷氣室外機，無格柵/側通風孔/風扇中樞",
+      "ring0_uses": ["building wall AC units"]
+    },
+    {
+      "id": "park_bench",
+      "name": "公園長椅",
+      "kind": "floor",
+      "origin": "bottom-center-minY0",
+      "facing": "-Z",
+      "file": "sculta/glb/park_bench.glb",
+      "source": "sculta/src/park_bench.sculta",
+      "preview": "sculta/preview/park_bench.png",
+      "triangles": 264,
+      "materials": 3,
+      "bbox": [-0.9, 0, -0.225, 0.9, 0.582, 0.263],
+      "bbox_note": "Y-up inspect: minXYZ..maxXYZ",
+      "gap_filled": "district.js 目前以 box 拼成的簡化長椅，無靠背傾斜與 U 型腳架",
+      "ring0_uses": ["park benches"]
+    }
+  ]
+}

@@ -81,7 +81,7 @@ export function redrawNlscMask(px, pz) {
   maskOrigin.set(ox, oz);
   maskTex.needsUpdate = true;
   maskRedraws++;
-  return maskRedraws;
+  return { cx: ox + MASK_WORLD / 2, cz: oz + MASK_WORLD / 2 };
 }
 export function nlscMaskStats() { return { maskRedraws }; }
 

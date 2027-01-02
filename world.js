@@ -411,14 +411,15 @@ function samplePath(flat, start) {
 }
 
 function makeBuilder(color) {
-  return { pos: [], col: color ? [] : null, idx: [], uv: [], lat: [] };
+  return { pos: [], col: color ? [] : null, idx: [], uv: [], lat: [], bridge: [] };
 }
-function pushVert(B, x, y, z, c, u, v, lat) {
+function pushVert(B, x, y, z, c, u, v, lat, bridge = 0) {
   const i = B.pos.length / 3;
   B.pos.push(x, y, z);
   if (B.col) B.col.push(c[0], c[1], c[2]);
   B.uv.push(u, v);
   B.lat.push(lat);
+  B.bridge.push(bridge);
   return i;
 }
 function perp(pts, i) {
@@ -455,7 +456,8 @@ function addStrip(B, pts, width, color, offset, flatCross, deck, lateral = 0) {
 }
 
 // 有厚度與側牆的帶狀面(公路、鐵路路基):平頂貼中心地形,下坡側補牆避免懸空
-function addRibbon(B, pts, width, topColor, sideColor, offset) {
+// bridgeFlags:每站是否為跨河橋面(1)或否(0),供 aBridge 屬性遮罩保留橋面
+function addRibbon(B, pts, width, topColor, sideColor, offset, bridgeFlags = null) {
   const n = pts.length; if (n < 2) return;
   const half = width / 2, base = B.pos.length / 3;
   const cum = [0];
@@ -467,10 +469,11 @@ function addRibbon(B, pts, width, topColor, sideColor, offset) {
     const bl = Math.min(heightAt(lx, lz) - 0.05, yTop - 0.3);
     const br = Math.min(heightAt(rx, rz) - 0.05, yTop - 0.3);
     const u = cum[i] / 4;
-    pushVert(B, lx, yTop, lz, topColor, u, 1, 1);  // 0 topL
-    pushVert(B, rx, yTop, rz, topColor, u, 0, -1);  // 1 topR
-    pushVert(B, lx, bl, lz, sideColor, u, 1, 1);   // 2 botL
-    pushVert(B, rx, br, rz, sideColor, u, 0, -1);   // 3 botR
+    const bf = bridgeFlags ? bridgeFlags[i] : 0;
+    pushVert(B, lx, yTop, lz, topColor, u, 1, 1, bf);  // 0 topL
+    pushVert(B, rx, yTop, rz, topColor, u, 0, -1, bf);  // 1 topR
+    pushVert(B, lx, bl, lz, sideColor, u, 1, 1, bf);   // 2 botL
+    pushVert(B, rx, br, rz, sideColor, u, 0, -1, bf);   // 3 botR
   }
   for (let i = 0; i < n - 1; i++) {
     const a = base + i * 4, b = a + 4;
@@ -489,6 +492,7 @@ function finishMesh(B, name, scene, matOpts = {}, color) {
   if (B.col) geo.setAttribute('color', new THREE.Float32BufferAttribute(B.col, 3));
   if (B.uv && B.uv.length) geo.setAttribute('uv', new THREE.Float32BufferAttribute(B.uv, 2));
   if (B.lat && B.lat.length) geo.setAttribute('aLat', new THREE.Float32BufferAttribute(B.lat, 1));
+  if (B.bridge && B.bridge.length) geo.setAttribute('aBridge', new THREE.Float32BufferAttribute(B.bridge, 1));
   geo.setIndex(new THREE.BufferAttribute(new Uint32Array(B.idx), 1));
   geo.computeVertexNormals();
   const { phong, water, material, ...opts } = matOpts;
@@ -519,10 +523,9 @@ export function buildRivers(scene) {
 // ---------- 真實湖泊/水庫(每湖一條 mesh,小湖歸屬單一街廓時與街廓水池互斥) ----------
 const SECTOR_W = 900; // 與 sectors.js SECTOR 同步:全域公路/湖泊按 900 m 世界對齊街廓切分
 const globalRoadPieces = new Map(), globalLakePieces = new Map(); // sector key -> Mesh[]
-const roadMaskMats = new Map(); // sector key -> [roadMaterial] (街廓載入時以遮罩 discard 簡化公路,橋面保留)
 function regGlobalPiece(map, key, mesh) { let a = map.get(key); if (!a) map.set(key, a = []); a.push(mesh); }
 // 街廓載入時隱藏該範圍的全域粗略公路/湖面,卸載時顯示(權責互斥:同一範圍只畫一套)
-// 公路以材質遮罩 discard(橋面保留),湖面以 mesh.visible 切換
+// 公路以 sector 紋理遮罩 discard(橋面保留),湖面以 mesh.visible 切換
 export function setSectorGlobalVisible(key, loaded) {
   setRoadMask(key, loaded);
   for (const m of globalLakePieces.get(key) || []) m.visible = !loaded;
@@ -615,63 +618,43 @@ export function roadDeckAt(x, z) {
   return best;
 }
 
+// 全域公路:單一合併 Mesh(不再按街廓切成 2632 條);aBridge 標記跨河橋面,sector 紋理(512×1024)依 (ix,iz) 決定街廓是否載入
+const SECTOR_TEX_W = 512, SECTOR_TEX_H = 1024, SECTOR_TEX_IX_OFF = 64; // ix 範圍 -54..265 → texel 10..329
+const sectorTexData = new Uint8Array(SECTOR_TEX_W * SECTOR_TEX_H);
+const sectorTex = new THREE.DataTexture(sectorTexData, SECTOR_TEX_W, SECTOR_TEX_H, THREE.RedFormat, THREE.UnsignedByteType);
+sectorTex.minFilter = THREE.NearestFilter; sectorTex.magFilter = THREE.NearestFilter; sectorTex.generateMipmaps = false;
+export function setRoadMask(key, on) {
+  const [ix, iz] = key.split('_').map(Number);
+  const tx = ix + SECTOR_TEX_IX_OFF, ty = iz;
+  if (tx < 0 || tx >= SECTOR_TEX_W || ty < 0 || ty >= SECTOR_TEX_H) return;
+  sectorTexData[ty * SECTOR_TEX_W + tx] = on ? 255 : 0;
+  sectorTex.needsUpdate = true;
+}
 export function buildRoads(scene) {
   const out = [];
   deckGrid = new Map(); deckSegs = [];
   // 全域只留 motorway/trunk 快速道路的粗略帶狀面;街廓載入時由 district 以真實路寬+人行道+標線接管,卸載時退回
+  const B = makeBuilder(null);
   for (const cls of ['motorway', 'trunk']) {
     const style = ROAD_STYLE[cls];
     const top = srgb(style.top), side = srgb(style.side);
-    const mats = new Map(); // sector key -> { B, mat, deckRanges }
     for (const flat of (mapData.roads && mapData.roads[cls]) || []) {
       const pts = samplePath(flat, 0);
       if (pts.length < 2) continue;
-      for (const [key, piece] of splitBySector(pts)) {
-        if (piece.length < 2) continue;
-        let ent = mats.get(key);
-        if (!ent) { ent = { B: makeBuilder(top), mat: roadMaterial(), deckRanges: [] }; mats.set(key, ent); }
-        addRibbon(ent.B, piece, style.w, top, side, 0.35); // 高於河面 0.15 m, 跨河時橋面在上
-        const ys = piece.map(p => surfaceY(p[0], p[1], true) + 0.35);
-        // 橋面沿程區間:高於地形 0.5 m 的段落,遮罩時保留
-        let cum = 0;
-        for (let i = 0; i < piece.length - 1; i++) {
-          const d = Math.hypot(piece[i + 1][0] - piece[i][0], piece[i + 1][1] - piece[i][1]);
-          const mid = [(piece[i][0] + piece[i + 1][0]) / 2, (piece[i][1] + piece[i + 1][1]) / 2];
-          if (surfaceY(mid[0], mid[1], true) - heightAt(mid[0], mid[1]) > 0.5) ent.deckRanges.push(new THREE.Vector2(cum, cum + d));
-          cum += d;
-          addDeckSeg(piece[i][0], piece[i][1], piece[i + 1][0], piece[i + 1][1], ys[i], ys[i + 1], style.w / 2);
-        }
+      const ys = pts.map(p => surfaceY(p[0], p[1], true) + 0.35);
+      // 橋面沿程區間:高於地形 0.5 m 的段落,遮罩時保留
+      const bridgeFlags = new Array(pts.length).fill(0);
+      for (let i = 0; i < pts.length - 1; i++) {
+        const mid = [(pts[i][0] + pts[i + 1][0]) / 2, (pts[i][1] + pts[i + 1][1]) / 2];
+        if (surfaceY(mid[0], mid[1], true) - heightAt(mid[0], mid[1]) > 0.5) { bridgeFlags[i] = 1; bridgeFlags[i + 1] = 1; }
+        addDeckSeg(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], ys[i], ys[i + 1], style.w / 2);
       }
-    }
-    for (const [key, ent] of mats) {
-      const mesh = finishMesh(ent.B, 'roads_' + cls + '_' + key, scene, { material: ent.mat });
-      if (mesh) {
-        mesh.castShadow = true; mesh.receiveShadow = true;
-        const [ix, iz] = key.split('_').map(Number);
-        ent.mat.userData.maskRect = new THREE.Vector4(ix * SECTOR_W, iz * SECTOR_W, (ix + 1) * SECTOR_W, (iz + 1) * SECTOR_W);
-        ent.mat.userData.deckRanges = ent.deckRanges.slice(0, 8);
-        roadMaskMats.get(key) ? roadMaskMats.get(key).push(ent.mat) : roadMaskMats.set(key, [ent.mat]);
-        for (const sh of ent.mat.userData.shaders) { // 已編譯過的 shader 同步遮罩資料
-          sh.uniforms.uMaskRect.value = ent.mat.userData.maskRect;
-          const dr = ent.mat.userData.deckRanges.slice();
-          while (dr.length < 8) dr.push(new THREE.Vector2(0, 0));
-          sh.uniforms.uDeckRanges.value = dr;
-          sh.uniforms.uDeckCount.value = Math.min(8, ent.mat.userData.deckRanges.length);
-        }
-        out.push(mesh);
-      }
+      addRibbon(B, pts, style.w, top, side, 0.35, bridgeFlags);
     }
   }
+  const mesh = finishMesh(B, 'roads_global', scene, { material: roadMaterial(sectorTex) });
+  if (mesh) { mesh.castShadow = true; mesh.receiveShadow = true; out.push(mesh); }
   return out;
-}
-// 街廓載入/卸載時切換該街廓全域公路的遮罩
-export function setRoadMask(key, on) {
-  const mats = roadMaskMats.get(key);
-  if (!mats) return;
-  for (const mat of mats) {
-    mat.userData.maskOn = on ? 1 : 0;
-    for (const sh of mat.userData.shaders) sh.uniforms.uMaskOn.value = on ? 1 : 0;
-  }
 }
 
 // ---------- 真實鐵路(道床 + 鋼軌) ----------

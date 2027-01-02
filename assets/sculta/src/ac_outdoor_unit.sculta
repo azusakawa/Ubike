@@ -1,0 +1,23 @@
+﻿# Canary 1: 冷氣室外機 (wall-mounted, Z-up)
+# 原點規則: 貼牆背面中心 Z=0, 面向 +Y (Sculta Z-up: 高度沿 +Z, 深度沿 +Y)
+# 尺寸: 寬 0.8 (X) x 高 0.5 (Z) x 深 0.45 (Y), 材質槽位 <= 3
+body = box(0.8, 0.45, 0.5, at=(0, 0.225, 0.25))
+body = body | mat("body", color=(0.78, 0.80, 0.82), metallic=0.1, roughness=0.55)
+# 前格柵: 水平凹槽 (cut, 從前面挖入)
+slots = [box(0.72, 0.02, 0.03, at=(0, 0.225, 0.05 + i * 0.11)) for i in range(4)]
+body = body | cut(slots, at=(0, 0.225, 0.05))
+# 頂蓋: 輕微凸起
+top = box(0.78, 0.42, 0.04, at=(0, 0.225, 0.51))
+top = top | mat("body", color=(0.78, 0.80, 0.82), metallic=0.1, roughness=0.55)
+# 側通風孔: 垂直凹槽
+vslots = [box(0.02, 0.02, 0.36, at=(0.39, 0.225, 0.13 + i * 0.12)) for i in range(3)]
+body = body | cut(vslots, at=(0.39, 0.225, 0.13))
+# 安裝腳: 底座兩側小墊腳
+foot_l = box(0.08, 0.35, 0.03, at=(-0.34, 0.225, 0.03))
+foot_l = foot_l | mat("dark", color=(0.25, 0.26, 0.28), metallic=0.4, roughness=0.45)
+foot_r = box(0.08, 0.35, 0.03, at=(0.34, 0.225, 0.03))
+foot_r = foot_r | mat("dark", color=(0.25, 0.26, 0.28), metallic=0.4, roughness=0.45)
+# 風扇中樞: 前面圓盤 (軸向沿 Y, 面朝前方)
+hub = cyl(0.09, 0.02, segs=24, axis="y", at=(0, 0.44, 0.30))
+hub = hub | mat("dark", color=(0.22, 0.23, 0.25), metallic=0.3, roughness=0.4)
+result = union([body, top, foot_l, foot_r, hub])

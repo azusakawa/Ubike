@@ -16,23 +16,25 @@ float fNoise(vec2 p) {
 }
 `;
 
-export function facadeMaterial({ vertexColors = true, side = THREE.DoubleSide, key = 'default', meta = true } = {}) {
+export function facadeMaterial({ vertexColors = true, side = THREE.DoubleSide, key = 'default', meta = true, subId = false } = {}) {
   const mat = new THREE.MeshStandardMaterial({ vertexColors, side, roughness: 0.9, metalness: 0.0 });
   usePBRSet(mat, 'tile', ['map']);
+  mat.userData.shaders = [];
   mat.onBeforeCompile = shader => {
+    mat.userData.shaders.push(shader);
+    if (subId) shader.uniforms.uSubHidden = { value: new Array(16).fill(0) };
     shader.vertexShader = 'varying vec3 vWPos;\nvarying vec3 vWNormal;\nvarying vec3 vMeta;\n' +
-      (meta ? 'attribute vec3 aMeta;\n' : '') + shader.vertexShader.replace(
+      (meta ? 'attribute vec3 aMeta;\n' : '') + (subId ? 'attribute float aSubId;\nvarying float vSubId;\n' : '') + shader.vertexShader.replace(
         '#include <begin_vertex>',
         `#include <begin_vertex>
   vWPos = (modelMatrix * vec4(position, 1.0)).xyz;
   vWNormal = normalize(mat3(modelMatrix) * objectNormal);
-  vMeta = ${meta ? 'aMeta' : 'vec3(-100000.0, 0.0, 0.0)'};`
+  vMeta = ${meta ? 'aMeta' : 'vec3(-100000.0, 0.0, 0.0)'};${subId ? '\n  vSubId = aSubId;' : ''}`
       );
-    shader.fragmentShader = 'varying vec3 vWPos;\nvarying vec3 vWNormal;\nvarying vec3 vMeta;\nfloat facadeRough = 0.9;\nfloat facadeMetal = 0.0;\n' + GLSL_NOISE +
+    shader.fragmentShader = 'varying vec3 vWPos;\nvarying vec3 vWNormal;\nvarying vec3 vMeta;\nfloat facadeRough = 0.9;\nfloat facadeMetal = 0.0;\n' + (subId ? 'uniform float uSubHidden[16];\nvarying float vSubId;\n' : '') + GLSL_NOISE +
       shader.fragmentShader.replace(
         '#include <color_fragment>',
-        `#include <color_fragment>
-  {
+        (subId ? '#include <color_fragment>\n    if (uSubHidden[int(vSubId)] > 0.5) discard;\n    {\n' : '#include <color_fragment>\n  {\n') + `
     vec3 fn = normalize(vWNormal);
     float wall = 1.0 - smoothstep(0.45, 0.8, abs(fn.y));
     if (wall > 0.01) {

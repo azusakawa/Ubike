@@ -95,7 +95,7 @@ import * as THREE from 'three';
 import * as W from './world.js';
 import { loadBuildings } from './nlsc-buildings.js';
 import { groundAt, resolveMove, cameraBlocked, physicsStats } from './local.js';
-import { initSectors, updateSectors, sectorStatus, sectorStats } from './sectors.js';
+import { initSectors, updateSectors, sectorStatus, sectorStats, subList, markNlscMaskDirty } from './sectors.js';
 import { nlscMaskStats } from './nlsc-buildings.js';
 import { districtTotals } from './district.js';
 import { tickWater, setMaxAnisotropy } from './surfaces.js';
@@ -325,7 +325,7 @@ addEventListener('keydown', e => {
   if (e.code === 'Escape' && bigMap.isOpen()) { bigMap.close(); return; }
   if (e.code === 'KeyT') firstPerson = !firstPerson;
   if (e.code === 'KeyN') ringBell();
-  if (e.code === 'KeyR') { px = W.wx(START.lon); pz = W.wz(START.lat); speed = 0; heading = 0; viewYaw = 0; viewPitch = 0; tripM = 0; dest = null; arrivedUntil = 0; snapCam = true; }
+  if (e.code === 'KeyR') { px = W.wx(START.lon); pz = W.wz(START.lat); speed = 0; heading = 0; viewYaw = 0; viewPitch = 0; tripM = 0; dest = null; arrivedUntil = 0; snapCam = true; markNlscMaskDirty(); }
   if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
 });
 addEventListener('keyup', e => keys[e.code] = false);
@@ -400,10 +400,12 @@ window.__perfStats = () => {
     ...sectorStats(), maskRedraws: nlscMaskStats().maskRedraws, renderMs: +renderMs.toFixed(2),
   };
 };
+window.__scene = scene;
 window.__ubike = {
   get: () => ({ px, pz, py: bike.position.y, rx: bike.rotation.x, ry: bike.rotation.y, rz: bike.rotation.z, speed, heading, cam: camera.position.toArray() }),
   go: (lon, lat, h) => { px = W.wx(lon); pz = W.wz(lat); if (h !== undefined) heading = h; speed = 0; snapCam = true; },
   sector: () => sectorStatus(),
+  subs: () => subList(),
   phys: () => ({ ...physicsStats(), districts: districtTotals() }),
 };
 
