@@ -6,7 +6,8 @@ import * as THREE from 'three';
 import * as W from './world.js';
 import { facadeMaterial, greenMaterial, GLSL_NOISE } from './facade.js';
 import { roadMaterial, walkMaterial, pathMaterial, waterMaterial } from './surfaces.js';
-import { addSurfSeg, addSurfRing, addObstaclePoly, addObstacleCircle, addCrown, nlscRoofAt, groundAt } from './local.js';
+import { addSurfSeg, addSurfRing, addObstaclePoly, addObstacleCircle, addCrown, nlscRoofAt, nlscRoofHeight, suppressNlsc, unsuppressNlsc, flatRing, groundAt } from './local.js';
+import { setNlscSubHidden } from './nlsc-buildings.js';
 
 // 與 tools/bake-sectors.js 及 sectors.js 執行期解析器保持同步
 export const ROAD_CLASSES = ['motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'residential', 'unclassified', 'service', 'living_street', 'pedestrian', 'footway', 'cycleway', 'path', 'steps', 'track'];
@@ -494,13 +495,19 @@ function drawJunction(ctx, r, fromStart, j) {
   const cum = polyCum(pts), total = cum[cum.length - 1];
   const s0 = j.s0;
   if (total < s0 + 5) return;
-  // 標線高度依交會處最高路面統一計算(相交各路 lift 最大值),避免路面斜切斑馬線
+  // 標線高度依交會處最高路面統一計算(相交各路 lift 與 ribbon 高度的最大值),避免路面斜切斑馬線
   const p = fromStart ? pts[0] : pts[pts.length - 1];
   let maxLift = r.lift;
-  for (const s of cellList(ctx.roadGrid, p[0], p[1]) || []) {
-    if (distToSeg(p[0], p[1], s.ax, s.az, s.bx, s.bz) < 0.8) maxLift = Math.max(maxLift, ctx.rds[s.ri].lift);
-  }
-  const yFn = (x, z) => ribbonHeight(r, x, z) + maxLift + 0.052; // 斑馬線/停止線高於黃白標線
+  const near = cellList(ctx.roadGrid, p[0], p[1]) || [];
+  for (const s of near) if (distToSeg(p[0], p[1], s.ax, s.az, s.bx, s.bz) < 0.8) maxLift = Math.max(maxLift, ctx.rds[s.ri].lift);
+  const yFn = (x, z) => {
+    let h = ribbonHeight(r, x, z);
+    for (const s of cellList(ctx.roadGrid, x, z) || []) {
+      if (s.ri === r.ri) continue;
+      if (distToSeg(x, z, s.ax, s.az, s.bx, s.bz) < 1.2) h = Math.max(h, ribbonHeight(ctx.rds[s.ri], x, z));
+    }
+    return h + maxLift + 0.052; // 斑馬線/停止線高於黃白標線
+  };
   // 斑馬線:沿路方向 3 m 寬(白條 0.5 m、間隔 0.5 m),位於橫向道路車道外緣之外
   const a = polyAt(pts, cum, s0), b = polyAt(pts, cum, s0 + 3.0);
   for (let u = -(w / 2 - 0.9); u <= w / 2 - 0.9 + 1e-6; u += 1.0) {
@@ -637,9 +644,10 @@ function addBuilding(ctx, entry) {
   for (const p of ring) { cx += p[0]; cz += p[1]; }
   cx /= ring.length; cz /= ring.length;
   // 官方 NLSC 屋頂覆蓋:中心 + 頂點有 ≥50% 落在官方屋頂內就跳過(不重複疊圖)
+  // Ring 0(detail)不跳過:改用 NLSC 屋頂高度作 OSM 建築的真實高度,並以 OSM 足跡抑制該區 NLSC
   let cov = nlscRoofAt(cx, cz) > 0 ? 1 : 0;
   for (const p of ring) if (nlscRoofAt(p[0], p[1]) > 0) cov++;
-  if (cov / (ring.length + 1) >= 0.5) { ctx.st.skippedNlsc++; return; }
+  if (!ctx.detail && cov / (ring.length + 1) >= 0.5) { ctx.st.skippedNlsc++; return; }
   // 每棟輪廓內縮 5 cm:相鄰連棟共用牆面不再完全貼合,避免垂直閃爍
   ring = insetRing(ring, 0.05);
   if (Math.abs(ringArea(ring)) < 6) return;
@@ -652,8 +660,13 @@ function addBuilding(ctx, entry) {
   cx /= ring.length; cz /= ring.length;
   const base = minH - 0.6;
   const gy = W.heightAt(cx, cz);
-  const top = Math.max(gy + h, maxH + 2.5);
+  let top = Math.max(gy + h, maxH + 2.5);
   if (top - base < 3) return;
+  // Ring 0:NLSC 屋頂高度為真實高度上限
+  if (ctx.detail) {
+    const nh = nlscRoofHeight(cx, cz);
+    if (nh > 0) top = Math.max(top, nh);
+  }
   const sty = pickBuildingStyle(hash(cx * 0.013 + cz * 0.017));
   const col = lin(sty.col);
   const fmeta = [gy, sty.style, 0];
@@ -716,6 +729,7 @@ function addBuilding(ctx, entry) {
   }
   addParapet(prop, ring, top, col);
   addRoofBoxes(ctx, ring, cx, cz, top, col);
+  if (ctx.detail) ctx.nlscFootprints.push(ring); // Ring 0:OSM 足跡抑制 NLSC(碰撞與 shader 遮罩)
   // Ring 0:實體 3D 模組(內凹窗框+玻璃、陽台、冷氣架),以世界座標雜湊決定,InstancedMesh 統一實例化
   if (ctx.detail) {
     const mod = (mat, x, y, z, sx, sy, sz, rot) => { let a = ctx.modBox.get(mat); if (!a) ctx.modBox.set(mat, a = []); a.push(x, y, z, sx, sy, sz, rot); };
@@ -1092,7 +1106,7 @@ export function buildDistrict(scene, owner, data, opts = {}) {
   const ctx = {
     owner, detail: !!opts.detail, fac: makeBuilder(true), prop: makeBuilder(), road: makeBuilder(false, true), walk: makeBuilder(false, true), path: makeBuilder(), marks: makeBuilder(),
     green: makeBuilder(), water: makeBuilder(),
-    roadGrid: new Map(), bldGrid: new Map(), buildings: [], waters: [], parks: [], trees: [], fxBox: new Map(), fxCyl: new Map(), fxDisc: new Map(), modBox: new Map(),
+    roadGrid: new Map(), bldGrid: new Map(), buildings: [], waters: [], parks: [], trees: [], fxBox: new Map(), fxCyl: new Map(), fxDisc: new Map(), modBox: new Map(), nlscFootprints: [],
     st: { buildings: 0, skippedNlsc: 0, arcades: 0, roads: 0, walks: 0, areas: 0, trees: 0, furniture: 0 },
   };
 
@@ -1206,6 +1220,14 @@ export function buildDistrict(scene, owner, data, opts = {}) {
 
   // ----- 建築(官方 NLSC 未覆蓋者) -----
   for (const e of data.buildings || []) addBuilding(ctx, e);
+  // Ring 0:OSM 足跡抑制 NLSC(碰撞改用 OSM 建築含騎樓,shader 遮罩隱藏覆蓋子格的 NLSC)
+  if (ctx.detail && ctx.nlscFootprints.length) {
+    suppressNlsc(owner, ctx.nlscFootprints.map(r => flatRing(r)));
+    const subs = new Set();
+    for (const r of ctx.nlscFootprints) for (const p of r) subs.add(Math.floor(p[0] / 225) + '_' + Math.floor(p[1] / 225));
+    for (const k of subs) { const [sx, sz] = k.split('_').map(Number); setNlscSubHidden(sx * 225 + 1, sz * 225 + 1, true); }
+    ctx.nlscSubKeys = subs;
+  }
 
   // ----- 樹木與街道家具 -----
   addTrees(ctx, data);
@@ -1214,6 +1236,7 @@ export function buildDistrict(scene, owner, data, opts = {}) {
   // ----- 建立網格並加入場景 -----
   const group = new THREE.Group();
   group.name = 'district_' + owner;
+  group.userData = { owner, nlscSubKeys: ctx.nlscSubKeys || null };
   const add = m => { if (m) group.add(m); };
   add(buildMesh(ctx.road, 'roads', MAT.road));
   add(buildMesh(ctx.walk, 'walks', MAT.walk));
@@ -1275,6 +1298,10 @@ export function buildDistrict(scene, owner, data, opts = {}) {
 // 卸載街廓:移除場景物件並釋放該街廓自己的幾何(共用材質與 Instanced 基礎幾何保留)
 export function disposeDistrict(group) {
   if (!group) return;
+  if (group.userData && group.userData.nlscSubKeys) {
+    unsuppressNlsc(group.userData.owner);
+    for (const k of group.userData.nlscSubKeys) { const [sx, sz] = k.split('_').map(Number); setNlscSubHidden(sx * 225 + 1, sz * 225 + 1, false); }
+  }
   group.traverse(o => {
     if (o.isInstancedMesh) o.dispose();
     else if (o.isMesh && o.geometry) o.geometry.dispose();

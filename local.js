@@ -21,6 +21,31 @@ const nlsc = {
   wallCells: new Map(), walls: [], // [ax,az,bx,bz,topY]
   wallIndex: new Map(),
 };
+// Ring 0 抑制:OSM 建築接管的足跡內,NLSC 屋頂/牆面暫停(由 OSM 建築含騎樓的碰撞接管)
+const nlscSupp = new Map(); // owner -> rings[] (flatRing)
+const nlscSuppCells = new Map(); // cellKey -> [{ owner, ring }]
+export function suppressNlsc(owner, rings) {
+  nlscSupp.set(owner, rings);
+  for (const r of rings) {
+    let x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9;
+    for (let i = 0; i < r.length; i += 2) { x0 = Math.min(x0, r[i]); x1 = Math.max(x1, r[i]); z0 = Math.min(z0, r[i + 1]); z1 = Math.max(z1, r[i + 1]); }
+    for (const k of addToGrid(nlscSuppCells, x0 - 0.5, z0 - 0.5, x1 + 0.5, z1 + 0.5, { owner, ring: r })) { /* 索引已建 */ }
+  }
+}
+export function unsuppressNlsc(owner) {
+  if (!nlscSupp.has(owner)) return;
+  nlscSupp.delete(owner);
+  for (const [k, arr] of nlscSuppCells) {
+    const keep = arr.filter(e => e.owner !== owner);
+    if (keep.length) nlscSuppCells.set(k, keep); else nlscSuppCells.delete(k);
+  }
+}
+function nlscSuppressed(x, z) {
+  const list = nlscSuppCells.get(cellOf(x, z));
+  if (!list) return false;
+  for (const e of list) if (pointInFlat(x, z, e.ring)) return true;
+  return false;
+}
 
 function pointInFlat(x, z, r) {
   let inside = false;
@@ -35,7 +60,7 @@ function distToSeg(px, pz, ax, az, bx, bz) {
   const t = L2 ? Math.max(0, Math.min(1, ((px - ax) * dx + (pz - az) * dz) / L2)) : 0;
   return Math.hypot(px - (ax + t * dx), pz - (az + t * dz));
 }
-function flatRing(ring) {
+export function flatRing(ring) {
   const out = new Float64Array(ring.length * 2);
   for (let i = 0; i < ring.length; i++) {
     const p = ring[i];
@@ -167,8 +192,8 @@ export function registerNlscBuildings(pos) {
     }
   }
 }
-// 回傳 (x,z) 是否落在 NLSC 官方建築屋頂下;是的話回傳屋頂高度(否則 0)
-export function nlscRoofAt(x, z) {
+// 回傳 (x,z) 落在 NLSC 官方建築屋頂下的屋頂高度(不受 Ring 0 抑制影響,供 OSM 建築取真實高度)
+export function nlscRoofHeight(x, z) {
   const list = nlsc.roofCells.get(cellOf(x, z));
   if (!list) return 0;
   for (const id of list) {
@@ -179,6 +204,11 @@ export function nlscRoofAt(x, z) {
     if (!((s1 < 0 || s2 < 0 || s3 < 0) && (s1 > 0 || s2 > 0 || s3 > 0))) return nlsc.roofs[o + 6];
   }
   return 0;
+}
+// 回傳 (x,z) 是否落在 NLSC 官方建築屋頂下;是的話回傳屋頂高度(否則 0);Ring 0 抑制區內視為無 NLSC
+export function nlscRoofAt(x, z) {
+  if (nlscSuppressed(x, z)) return 0;
+  return nlscRoofHeight(x, z);
 }
 export function physicsStats() {
   return {
@@ -219,6 +249,7 @@ export function resolveMove(ox, oz, nx, nz, r) {
     const walls = nlsc.wallCells.get(cellOf(x, z));
     if (walls) for (const id of walls) {
       const o = id * 5, ax = nlsc.walls[o], az = nlsc.walls[o + 1], bx = nlsc.walls[o + 2], bz = nlsc.walls[o + 3];
+      if (nlscSuppressed((ax + bx) / 2, (az + bz) / 2)) continue; // Ring 0:OSM 建築(含騎樓)接管牆面碰撞
       const dx = bx - ax, dz = bz - az, L2 = dx * dx + dz * dz;
       const t = L2 ? Math.max(0, Math.min(1, ((x - ax) * dx + (z - az) * dz) / L2)) : 0;
       const qx = ax + t * dx, qz = az + t * dz;
@@ -290,6 +321,7 @@ export function cameraBlocked(x, z, y) {
   const roofs = nlsc.roofCells.get(ck);
   if (roofs) for (const id of roofs) {
     const o = id * 7, ax = nlsc.roofs[o], az = nlsc.roofs[o + 1], bx = nlsc.roofs[o + 2], bz = nlsc.roofs[o + 3], cx = nlsc.roofs[o + 4], cz = nlsc.roofs[o + 5];
+    if (nlscSuppressed((ax + bx + cx) / 3, (az + bz + cz) / 3)) continue; // Ring 0:OSM 建築接管屋頂遮擋
     if (y > nlsc.roofs[o + 6] + 0.3) continue;
     const s1 = (bx - ax) * (z - az) - (bz - az) * (x - ax);
     const s2 = (cx - bx) * (z - bz) - (cz - bz) * (x - bx);
@@ -299,6 +331,7 @@ export function cameraBlocked(x, z, y) {
   const walls = nlsc.wallCells.get(ck);
   if (walls) for (const id of walls) {
     const o = id * 5, ax = nlsc.walls[o], az = nlsc.walls[o + 1], bx = nlsc.walls[o + 2], bz = nlsc.walls[o + 3];
+    if (nlscSuppressed((ax + bx) / 2, (az + bz) / 2)) continue;
     if (y > nlsc.walls[o + 4] + 0.1) continue;
     if (distToSeg(x, z, ax, az, bx, bz) < 0.32) return true;
   }

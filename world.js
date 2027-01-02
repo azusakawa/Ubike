@@ -519,10 +519,12 @@ export function buildRivers(scene) {
 // ---------- 真實湖泊/水庫(每湖一條 mesh,小湖歸屬單一街廓時與街廓水池互斥) ----------
 const SECTOR_W = 900; // 與 sectors.js SECTOR 同步:全域公路/湖泊按 900 m 世界對齊街廓切分
 const globalRoadPieces = new Map(), globalLakePieces = new Map(); // sector key -> Mesh[]
+const roadMaskMats = new Map(); // sector key -> [roadMaterial] (街廓載入時以遮罩 discard 簡化公路,橋面保留)
 function regGlobalPiece(map, key, mesh) { let a = map.get(key); if (!a) map.set(key, a = []); a.push(mesh); }
 // 街廓載入時隱藏該範圍的全域粗略公路/湖面,卸載時顯示(權責互斥:同一範圍只畫一套)
+// 公路以材質遮罩 discard(橋面保留),湖面以 mesh.visible 切換
 export function setSectorGlobalVisible(key, loaded) {
-  for (const m of globalRoadPieces.get(key) || []) m.visible = !loaded;
+  setRoadMask(key, loaded);
   for (const m of globalLakePieces.get(key) || []) m.visible = !loaded;
 }
 const sectorKeyOf = (x, z) => Math.floor(x / SECTOR_W) + '_' + Math.floor(z / SECTOR_W);
@@ -620,25 +622,56 @@ export function buildRoads(scene) {
   for (const cls of ['motorway', 'trunk']) {
     const style = ROAD_STYLE[cls];
     const top = srgb(style.top), side = srgb(style.side);
-    const mats = new Map(); // sector key -> { B, mat }
+    const mats = new Map(); // sector key -> { B, mat, deckRanges }
     for (const flat of (mapData.roads && mapData.roads[cls]) || []) {
       const pts = samplePath(flat, 0);
       if (pts.length < 2) continue;
       for (const [key, piece] of splitBySector(pts)) {
         if (piece.length < 2) continue;
         let ent = mats.get(key);
-        if (!ent) { ent = { B: makeBuilder(top), mat: roadMaterial() }; mats.set(key, ent); }
+        if (!ent) { ent = { B: makeBuilder(top), mat: roadMaterial(), deckRanges: [] }; mats.set(key, ent); }
         addRibbon(ent.B, piece, style.w, top, side, 0.35); // 高於河面 0.15 m, 跨河時橋面在上
         const ys = piece.map(p => surfaceY(p[0], p[1], true) + 0.35);
-        for (let i = 0; i < piece.length - 1; i++) addDeckSeg(piece[i][0], piece[i][1], piece[i + 1][0], piece[i + 1][1], ys[i], ys[i + 1], style.w / 2);
+        // 橋面沿程區間:高於地形 0.5 m 的段落,遮罩時保留
+        let cum = 0;
+        for (let i = 0; i < piece.length - 1; i++) {
+          const d = Math.hypot(piece[i + 1][0] - piece[i][0], piece[i + 1][1] - piece[i][1]);
+          const mid = [(piece[i][0] + piece[i + 1][0]) / 2, (piece[i][1] + piece[i + 1][1]) / 2];
+          if (surfaceY(mid[0], mid[1], true) - heightAt(mid[0], mid[1]) > 0.5) ent.deckRanges.push(new THREE.Vector2(cum, cum + d));
+          cum += d;
+          addDeckSeg(piece[i][0], piece[i][1], piece[i + 1][0], piece[i + 1][1], ys[i], ys[i + 1], style.w / 2);
+        }
       }
     }
     for (const [key, ent] of mats) {
       const mesh = finishMesh(ent.B, 'roads_' + cls + '_' + key, scene, { material: ent.mat });
-      if (mesh) { mesh.castShadow = true; mesh.receiveShadow = true; regGlobalPiece(globalRoadPieces, key, mesh); out.push(mesh); }
+      if (mesh) {
+        mesh.castShadow = true; mesh.receiveShadow = true;
+        const [ix, iz] = key.split('_').map(Number);
+        ent.mat.userData.maskRect = new THREE.Vector4(ix * SECTOR_W, iz * SECTOR_W, (ix + 1) * SECTOR_W, (iz + 1) * SECTOR_W);
+        ent.mat.userData.deckRanges = ent.deckRanges.slice(0, 8);
+        roadMaskMats.get(key) ? roadMaskMats.get(key).push(ent.mat) : roadMaskMats.set(key, [ent.mat]);
+        for (const sh of ent.mat.userData.shaders) { // 已編譯過的 shader 同步遮罩資料
+          sh.uniforms.uMaskRect.value = ent.mat.userData.maskRect;
+          const dr = ent.mat.userData.deckRanges.slice();
+          while (dr.length < 8) dr.push(new THREE.Vector2(0, 0));
+          sh.uniforms.uDeckRanges.value = dr;
+          sh.uniforms.uDeckCount.value = Math.min(8, ent.mat.userData.deckRanges.length);
+        }
+        out.push(mesh);
+      }
     }
   }
   return out;
+}
+// 街廓載入/卸載時切換該街廓全域公路的遮罩
+export function setRoadMask(key, on) {
+  const mats = roadMaskMats.get(key);
+  if (!mats) return;
+  for (const mat of mats) {
+    mat.userData.maskOn = on ? 1 : 0;
+    for (const sh of mat.userData.shaders) sh.uniforms.uMaskOn.value = on ? 1 : 0;
+  }
 }
 
 // ---------- 真實鐵路(道床 + 鋼軌) ----------

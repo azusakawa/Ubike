@@ -6,7 +6,9 @@ import { buildDistrict, disposeDistrict, ROAD_CLASSES as RUNTIME_RC, AREA_KINDS 
 import { unregisterOwner } from './local.js';
 
 export const SECTOR = 900;
-const LOAD_R = 1300, UNLOAD_R = 2900;
+export const SUB = 225; // 900 m 街廓邏輯拆 4×4 子格,獨立升降級
+const LOAD_R = 1300, UNLOAD_R = 1800;
+const RING0_R = 250, RING1_R = 1100; // Ring 0:0–250 m 高細節;Ring 1:250 m–1.1 km 標準;1.1–1.8 km 保留;>1.8 km 卸載
 const FETCH_TIMEOUT = 20000;
 const CACHE_V = 1;
 const ENDPOINTS = [
@@ -24,7 +26,8 @@ if (RUNTIME_RC.join() !== ROAD_CLASSES.join() || RUNTIME_AK.join() !== AREA_KIND
 // ---------- 街廓狀態 ----------
 let scene = null, seedKeys = null, paused = false;
 let queue = [], busyRec = null, manifestPromise = null, dbPromise = null, obsText = '';
-const sectors = new Map(); // key -> { key, ix, iz, state, dist, group, owner, stats, tries, retryAt, lastErr }
+let playerX = 0, playerZ = 0;
+const sectors = new Map(); // key -> { key, ix, iz, state, dist, group, owner, stats, tries, retryAt, lastErr, detail, subs: Map<subKey, ring> }
 
 // ---------- IndexedDB 快取 ----------
 function openDb() {
@@ -312,6 +315,27 @@ function distToRect(x, z, ix, iz) {
   const dz = Math.max(iz * SECTOR - z, 0, z - (iz + 1) * SECTOR);
   return Math.hypot(dx, dz);
 }
+// 子格距離(225 m 全域對齊):決定子格所屬環(Ring 0 <250 m、Ring 1 <1.1 km、其餘保留)
+function subDist(x, z, six, siz) {
+  const dx = Math.max(six * SUB - x, 0, x - (six + 1) * SUB);
+  const dz = Math.max(siz * SUB - z, 0, z - (siz + 1) * SUB);
+  return Math.hypot(dx, dz);
+}
+function sectorHasRing0(rec, x, z) {
+  for (let sx = 0; sx < 4; sx++) for (let sz = 0; sz < 4; sz++)
+    if (subDist(x, z, rec.ix * 4 + sx, rec.iz * 4 + sz) < RING0_R) return true;
+  return false;
+}
+// 子格升降級:任一子格進入 Ring 0 且街廓尚未高細節時,以 detail 重建(升級一次,降級等卸載)
+function upgradeSector(rec) {
+  if (rec.state !== 'ready' || rec.detail || rec.upgrading) return;
+  rec.upgrading = true;
+  unregisterOwner(rec.owner);
+  disposeDistrict(rec.group);
+  const { group, stats } = buildDistrict(scene, rec.owner, rec.data, { detail: true });
+  rec.group = group; rec.stats = stats; rec.detail = true; rec.upgrading = false;
+  W.setSectorGlobalVisible(rec.key, true);
+}
 async function runSector(rec, allowNet) {
   try {
     let data = null, fromNet = false;
@@ -328,8 +352,9 @@ async function runSector(rec, allowNet) {
     if (rec.dist > UNLOAD_R || !scene) { if (fromNet) idbPut(rec.key, data); sectors.delete(rec.key); return; }
     rec.state = 'building';
     const owner = 'sector_' + rec.key;
-    const { group, stats } = buildDistrict(scene, owner, data, { detail: rec.dist < 250 }); // Ring 0(250 m 內)用實體 3D 建築模組
-    rec.group = group; rec.owner = owner; rec.stats = stats; rec.state = 'ready'; rec.tries = 0; rec.lastErr = null;
+    const detail = sectorHasRing0(rec, playerX, playerZ);
+    const { group, stats } = buildDistrict(scene, owner, data, { detail });
+    rec.group = group; rec.owner = owner; rec.stats = stats; rec.state = 'ready'; rec.tries = 0; rec.lastErr = null; rec.detail = detail; rec.data = data;
     W.setSectorGlobalVisible(rec.key, true); // 街廓接管後隱藏全域粗略公路/湖面(單一真相來源)
     if (fromNet) idbPut(rec.key, data);
     console.log(`sector ${rec.key}: bld ${stats.buildings} (nlsc-overlap skipped ${stats.skippedNlsc}, arcade ${stats.arcades}) roads ${stats.roads} (sidewalk ${stats.walks}) areas ${stats.areas} trees ${stats.trees} furniture ${stats.furniture}` + (fromNet ? ' [Overpass]' : ''));
@@ -361,6 +386,7 @@ function setHud(readyNear, needNear, loadingNear, failedNear) {
 // 每幀呼叫:排入 1.3 km 內缺少的街廓、卸載 2.9 km 外的街廓、更新 HUD 並啟動下一個抓取
 export function updateSectors(x, z) {
   if (!scene || !seedKeys) return;
+  playerX = x; playerZ = z;
   const now = performance.now();
   // 需要的範圍
   const ix0 = Math.floor((x - LOAD_R) / SECTOR), ix1 = Math.floor((x + LOAD_R) / SECTOR);
@@ -371,7 +397,7 @@ export function updateSectors(x, z) {
     const key = keyOf(ix, iz);
     let rec = sectors.get(key);
     if (!rec) {
-      rec = { key, ix, iz, state: 'idle', dist: d, group: null, owner: null, stats: null, tries: 0, retryAt: 0, lastErr: null };
+      rec = { key, ix, iz, state: 'idle', dist: d, group: null, owner: null, stats: null, tries: 0, retryAt: 0, lastErr: null, detail: false, data: null, subs: new Map() };
       sectors.set(key, rec);
     }
     rec.dist = d;
@@ -401,6 +427,17 @@ export function updateSectors(x, z) {
       if (rec.state === 'queued') rec.state = 'idle';
       return false;
     });
+  }
+  // 三環子格評估:已載入街廓的子格進 Ring 0 時升級為高細節
+  for (const rec of sectors.values()) {
+    if (rec.state !== 'ready') continue;
+    let ring0 = false;
+    for (let sx = 0; sx < 4; sx++) for (let sz = 0; sz < 4; sz++) {
+      const d = subDist(x, z, rec.ix * 4 + sx, rec.iz * 4 + sz);
+      rec.subs.set(rec.ix * 4 + sx + '_' + (rec.iz * 4 + sz), d < RING0_R ? 0 : d < RING1_R ? 1 : 2);
+      if (d < RING0_R) ring0 = true;
+    }
+    if (ring0 && !rec.detail) upgradeSector(rec);
   }
   let need = 0, ready = 0, loading = 0, failed = 0;
   for (const rec of sectors.values()) {

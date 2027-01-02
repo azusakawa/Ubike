@@ -219,12 +219,34 @@ function hookPBR(shader, body, fragDecl = '', pre = '') {
 }
 
 // ---------- 柏油路面(aLat: 正規化橫向位置 ±1,非車道面 999;細節由 4 m 瓷片貼圖提供) ----------
+// 遮罩:街廓載入時,簡化公路在街廓矩形內 discard,跨河橋面(deck 沿程區間)保留
 export function roadMaterial() {
   const mat = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.92, metalness: 0.0 });
   usePBRSet(mat, 'asphalt');
+  mat.userData.shaders = [];
+  mat.userData.maskRect = new THREE.Vector4(0, 0, 0, 0);
+  mat.userData.maskOn = 0;
+  mat.userData.deckRanges = [];
   mat.onBeforeCompile = shader => {
+    mat.userData.shaders.push(shader);
+    shader.uniforms.uMaskRect = { value: mat.userData.maskRect };
+    shader.uniforms.uMaskOn = { value: mat.userData.maskOn };
+    const dr = (mat.userData.deckRanges || []).filter(v => v && typeof v.x === 'number');
+    while (dr.length < 8) dr.push(new THREE.Vector2(0, 0));
+    shader.uniforms.uDeckRanges = { value: dr };
+    shader.uniforms.uDeckCount = { value: Math.min(8, (mat.userData.deckRanges || []).length) };
+    shader.fragmentShader = 'uniform vec4 uMaskRect;\nuniform int uMaskOn;\nuniform vec2 uDeckRanges[8];\nuniform int uDeckCount;\n' + shader.fragmentShader;
     vertWorld(shader, 'attribute float aLat;\nvarying float vLat;\n', 'vLat = aLat;');
     hookPBR(shader, `{
+      if (uMaskOn == 1 && vWPos.x >= uMaskRect.x && vWPos.x < uMaskRect.z && vWPos.z >= uMaskRect.y && vWPos.z < uMaskRect.w) {
+        float s = vMapUv.x * 4.0;
+        bool onDeck = false;
+        for (int i = 0; i < 8; i++) {
+          if (i >= uDeckCount) break;
+          if (s >= uDeckRanges[i].x && s <= uDeckRanges[i].y) onDeck = true;
+        }
+        if (!onDeck) discard;
+      }
       float topF = smoothstep(0.55, 0.9, abs(_wn.y));
       if (topF > 0.01) {
         vec2 q = mod(vWPos.xz, 512.0); // 世界座標過大,先摺回小範圍以免雜訊精度流失
